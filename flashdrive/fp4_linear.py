@@ -10,6 +10,7 @@ if plain max calibration degrades it).
 """
 
 import logging
+import os
 
 import torch
 import torch.nn as nn
@@ -19,6 +20,10 @@ from flashdrive.fusion import FusedLinear
 logger = logging.getLogger(__name__)
 
 _FP4_GLOBAL = 448.0 * 6.0
+# Per-call activation global scale (an amax kernel per GEMM, graph-safe)
+# instead of the window-0 static calibration: removes outlier clipping at
+# ~0.5ms/token, for isolating static-scale error from intrinsic fp4 noise.
+_DYNAMIC_ACT_SCALE = os.environ.get("FLASHDRIVE_FP4_DYNAMIC", "0") == "1"
 
 
 class Fp4Linear(nn.Module):
@@ -56,18 +61,27 @@ class Fp4Linear(nn.Module):
         self.input_global_scale.fill_(_FP4_GLOBAL / amax)
         self.alpha.copy_((1.0 / (self.weight_global_scale * self.input_global_scale)).view(1))
 
+    # Dynamo cannot trace mm_fp4 (flashinfer's autotuner uses PEP-585
+    # generics); the step body is not fullgraph, and replays are CUDA-graph
+    # captured, so the graph break costs nothing at decode time.
+    @torch.compiler.disable
     def forward(self, x: torch.Tensor):
         from flashinfer.fp4_quantization import fp4_quantize
         from flashinfer.gemm import mm_fp4
 
         x_2d = x.reshape(-1, self.in_features).to(torch.bfloat16)
-        x_fp4, x_sf = fp4_quantize(x_2d, self.input_global_scale)
+        if _DYNAMIC_ACT_SCALE:
+            x_gs = _FP4_GLOBAL / x_2d.abs().amax().float().clamp(min=1e-6).view(1)
+            alpha = 1.0 / (self.weight_global_scale * x_gs)
+        else:
+            x_gs, alpha = self.input_global_scale, self.alpha
+        x_fp4, x_sf = fp4_quantize(x_2d, x_gs)
         out = mm_fp4(
             x_fp4,
             self.weight_fp4_t,
             x_sf,
             self.weight_sf_t,
-            self.alpha,
+            alpha,
             torch.bfloat16,
             backend="cutlass",
         )
@@ -87,10 +101,27 @@ class Fp4Linear(nn.Module):
 def quantize_vlm_fp4(model: nn.Module) -> int:
     """Swap every decoder-layer linear of the VLM language model to Fp4Linear
     and arm input-amax calibration hooks (freeze via finalize_fp4_calibration).
-    Run before the first window; lm_head / embeddings / expert stay bf16."""
+    Run before the first window; lm_head / embeddings / expert stay bf16.
+
+    FLASHDRIVE_FP4_FP8_LAYERS (e.g. "0,1,62,63") keeps those decoder layers on
+    Fp8RowLinear — the quantization-sensitive ends of the stack at ~0.25ms.
+    """
+    from flashdrive.fp8_linear import Fp8RowLinear
+
+    fp8_layers = {
+        int(i)
+        for i in os.environ.get("FLASHDRIVE_FP4_FP8_LAYERS", "").split(",")
+        if i.strip()
+    }
     swapped = 0
     hooks = []
-    for layer in model.vlm.model.language_model.layers:
+    for idx, layer in enumerate(model.vlm.model.language_model.layers):
+        if idx in fp8_layers:
+            for parent in layer.modules():
+                for name, child in list(parent.named_children()):
+                    if isinstance(child, (nn.Linear, FusedLinear)):
+                        setattr(parent, name, Fp8RowLinear(child).to(child.weight.device))
+            continue
         for parent in layer.modules():
             for name, child in list(parent.named_children()):
                 if isinstance(child, (nn.Linear, FusedLinear)):
