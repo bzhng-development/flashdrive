@@ -27,6 +27,35 @@ logger = logging.getLogger(__name__)
 _WORKSPACE_BYTES = 128 * 1024 * 1024
 
 
+def _capture_graph(body) -> Any:
+    """Capture ``body`` as a replayable graph.
+
+    Prefers sglang's Breakable CUDA Graph (segments split at
+    ``eager_on_graph`` break points, one shared pinned mempool) so future
+    eager islands — wrapper replans, host-side updates — can live inside a
+    capture; a plain ``torch.cuda.CUDAGraph`` is the fallback when sglang is
+    not installed. Both return an object with ``.replay()``.
+    """
+    try:
+        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (  # noqa: E501
+            BreakableCUDAGraph,
+            BreakableCUDAGraphCapture,
+        )
+    except ImportError:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            body()
+        return graph
+
+    graph = BreakableCUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with BreakableCUDAGraphCapture(cuda_graph=graph, stream=stream):
+        body()
+    torch.cuda.current_stream().wait_stream(stream)
+    return graph
+
+
 class _LayerContext:
     """Per-attention-layer handle onto the shared fast-attention state.
 
@@ -344,10 +373,7 @@ class FlashInferDecode:
                 for _ in range(3 if compile_mode is not None else 1):
                     runner()
                 torch.cuda.synchronize()
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    runner()
-                self._p_graph = graph
+                self._p_graph = _capture_graph(runner)
             finally:
                 self._set_active(False)
             return self._p_out_buf
@@ -414,10 +440,7 @@ class FlashInferDecode:
             for _ in range(3 if compile_mode is not None else 1):
                 runner()
             torch.cuda.synchronize()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                runner()
-            self._graph = graph
+            self._graph = _capture_graph(runner)
         finally:
             self._set_active(False)
 
@@ -518,10 +541,7 @@ class FlashInferDecode:
                 for _ in range(3 if compile_mode is not None else 1):
                     runner()
                 torch.cuda.synchronize()
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    runner()
-                self._a_graph = graph
+                self._a_graph = _capture_graph(runner)
             finally:
                 self._set_expert_active(False)
         elif signature != self._a_signature:
