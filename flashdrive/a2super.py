@@ -58,16 +58,28 @@ def _sample_with_bias(
     bias: torch.Tensor,
     temperature: float,
     top_p: float = 1.0,
+    sample_offset: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sample one token per row with an additive logits bias (id-level masking).
 
     The bias carries ``-inf`` on the ids the original model's logits processors
     forbid during CoT decoding. Greedy at ``temperature=0``; otherwise nucleus
-    sampling matching transformers' ``TopPLogitsWarper``.
+    sampling. With ``sample_offset`` (a device scalar the caller bumps before
+    each graph replay), the vocab-size sort/cumsum/scatter chain is replaced by
+    flashinfer's rejection sampler; otherwise the transformers-equivalent
+    ``TopPLogitsWarper`` path runs.
     """
     logits = logits + bias
     if temperature <= 0:
         return logits.argmax(dim=-1, keepdim=True)
+    if sample_offset is not None:
+        from flashinfer.sampling import top_p_sampling_from_probs
+
+        probs = torch.softmax(logits.float() / temperature, dim=-1)
+        tokens = top_p_sampling_from_probs(
+            probs, top_p, seed=sample_offset.new_zeros(1), offset=sample_offset
+        )
+        return tokens.view(-1, 1).to(torch.long)
     probs = torch.softmax(logits / temperature, dim=-1)
     if top_p < 1.0:
         sorted_probs, sorted_idx = probs.sort(dim=-1, descending=True)
@@ -137,6 +149,25 @@ class ARDecodeMixin:
             if eos_id != self.traj_start_token_id:
                 bias[eos_id] = float("-inf")
         self._ar_logits_bias = bias
+
+        # flashinfer rejection-sampler top-p (replaces the vocab-size
+        # sort/cumsum chain in the captured graphs); the offset buffer is
+        # bumped host-side before every replay for fresh randomness.
+        self._ar_sample_offset = None
+        self._ar_sample_step = 0
+        if os.environ.get("FLASHDRIVE_FI_SAMPLING", "1") != "0":
+            try:
+                from flashinfer.sampling import top_p_sampling_from_probs  # noqa: F401
+
+                self._ar_sample_offset = torch.zeros(1, dtype=torch.int64, device=device)
+                logger.info("flashinfer top-p sampling enabled.")
+            except ImportError:
+                pass
+
+    def _bump_sample_offset(self) -> None:
+        if self._ar_sample_offset is not None:
+            self._ar_sample_step += 1
+            self._ar_sample_offset.fill_(self._ar_sample_step)
 
     # =========================== Compiled primitives ===========================
 
@@ -423,9 +454,11 @@ class A2SuperMixin:
         # ---- first window: size + allocate the stream state, prefill KV, bail out ----
         if self._past_key_values is None:
             self.prefill_seq_length = input_ids.shape[1]
-            # Decode slots (budget + anchor) sit between the prompt and the action block.
+            # Decode slots sit between the prompt and the action block: the
+            # prefill's first sampled token + max_new_tokens loop steps + the
+            # appended anchor when the budget exhausts without one.
             self.max_cache_len = (
-                self.prefill_seq_length + max_new_tokens + 1 + self.num_action_tokens
+                self.prefill_seq_length + max_new_tokens + 2 + self.num_action_tokens
             )
             self._past_key_values = StaticCache(
                 config=self.vlm.config,

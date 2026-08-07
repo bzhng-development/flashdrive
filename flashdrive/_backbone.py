@@ -241,6 +241,35 @@ class Qwen3VLTextAttention(qwen3vl.Qwen3VLTextAttention):
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
+        # Fully fused pre-attention: one kernel does per-head QK norm, RoPE,
+        # the un-roped cache write, and the roped/hot scratch writes
+        # (sglang jit fused_qk_norm_rope_store) — replacing the norm / rope /
+        # update / index_copy chain below.
+        fi_ctx = self._fi_ctx
+        if (
+            fi_ctx is not None
+            and fi_ctx.active
+            and fi_ctx.shared.use_fused_qkv
+            and self.fuse_qkv
+            and hidden_states.shape[0] == 1
+            and fi_ctx.matches(hidden_states.shape[1])
+        ):
+            qkv_concat = self.qkv_proj.forward_concat(hidden_states)[0].to(torch.bfloat16)
+            cos, sin = position_embeddings
+            cos_sin = torch.stack(
+                (cos[0, cache_position], sin[0, cache_position]), dim=1
+            ).float()
+            attn_output = fi_ctx.attend_fused(
+                qkv_concat,
+                cos_sin,
+                cache_position,
+                q_norm_weight=self.q_norm.weight,
+                k_norm_weight=self.k_norm.weight,
+                eps=self.q_norm.variance_epsilon,
+                cache_layer=past_key_values.layers[self.layer_idx],
+            )
+            return self.o_proj(attn_output), None
+
         if self.fuse_qkv:
             query_states, key_states, value_states = self.qkv_proj(hidden_states)
         else:

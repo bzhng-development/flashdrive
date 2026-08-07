@@ -110,6 +110,66 @@ class _LayerContext:
             )
         return out.reshape(1, seq_len, -1)
 
+    @torch.compiler.disable
+    def attend_fused(
+        self,
+        qkv: torch.Tensor,  # (q_len, (Hq + 2*Hkv) * D) bf16, packed q|k|v
+        cos_sin: torch.Tensor,  # (q_len, 2, D) float32 gathered rows
+        cache_position: torch.Tensor,  # (q_len,)
+        *,
+        q_norm_weight: torch.Tensor,
+        k_norm_weight: torch.Tensor,
+        eps: float,
+        cache_layer,
+    ) -> torch.Tensor:
+        """Single-kernel pre-attention (norm + rope + cache + scratch stores)
+        followed by the wrapper attention. Returns (1, q_len, Hq * D).
+
+        Kept out of torch.compile: functionalization of the custom op's
+        mutations through permuted views of the external caches silently drops
+        the writes — the graph break keeps them real (manual capture still
+        records the kernels).
+        """
+        shared = self.shared
+        seq_len = qkv.shape[0]
+        num_pages = shared.max_cache_len
+        head_dim = shared.head_dim
+        num_kv = shared.num_kv_heads
+
+        k_hot = shared.k_scratch[self.layer_idx].view(num_pages, num_kv, head_dim)
+        v_hot = shared.v_scratch[self.layer_idx].view(num_pages, num_kv, head_dim)
+        # HF StaticCache is (B, H, L, D); expose batch 0 as a strided
+        # (page, head, D) view — the kernel honors the strides.
+        k_cache = cache_layer.keys[0].permute(1, 0, 2)
+        v_cache = cache_layer.values[0].permute(1, 0, 2)
+
+        num_q_heads = (qkv.shape[1] - 2 * num_kv * head_dim) // head_dim
+        q_out = qkv.new_empty(seq_len, num_q_heads * head_dim)
+        shared.fused_store(
+            qkv,
+            q_out,
+            k_cache,
+            k_hot,
+            v_cache,
+            v_hot,
+            q_norm_weight,
+            k_norm_weight,
+            cos_sin,
+            cache_position,
+            eps,
+        )
+
+        q = q_out.view(seq_len, num_q_heads, head_dim)
+        k_scratch = shared.k_scratch[self.layer_idx]
+        v_scratch = shared.v_scratch[self.layer_idx]
+        if seq_len == 1:
+            out = shared.wrapper.run(q, (k_scratch, v_scratch), **shared.run_kwargs)
+        elif seq_len == shared.window_q_len and self.q_len == 1:
+            out = shared.prefill_wrapper.run(q, (k_scratch, v_scratch), **shared.run_kwargs)
+        else:
+            out = shared.expert_wrapper.run(q, (k_scratch, v_scratch), **shared.run_kwargs)
+        return out.reshape(1, seq_len, -1)
+
 
 class FlashInferDecode:
     """Shared decode-attention state + the captured decode-step graph."""
@@ -144,6 +204,24 @@ class FlashInferDecode:
             flashinfer.BatchDecodeWithPagedKVCacheWrapper.run
         ).parameters
         self.run_kwargs = {"enable_pdl": True} if "enable_pdl" in run_params else {}
+
+        # Fully fused pre-attention kernel (sglang jit), when that branch of
+        # sglang is importable; FLASHDRIVE_FUSED_QKV=0 disables.
+        import os
+
+        self.fused_store = None
+        self.use_fused_qkv = False
+        if os.environ.get("FLASHDRIVE_FUSED_QKV", "1") != "0":
+            try:
+                from sglang.kernels.ops.elementwise.fused_qk_norm_rope_store import (
+                    fused_qk_norm_rope_store,
+                )
+
+                self.fused_store = fused_qk_norm_rope_store
+                self.use_fused_qkv = True
+                logger.info("fused_qk_norm_rope_store enabled for pre-attention.")
+            except ImportError:
+                pass
 
     # ============================ Wiring ============================
 
@@ -337,7 +415,13 @@ class FlashInferDecode:
         from flashdrive.a2super import _sample_with_bias
 
         self._p_out_buf.copy_(
-            _sample_with_bias(logits, model._ar_logits_bias, self._temperature, self._top_p)
+            _sample_with_bias(
+                logits,
+                model._ar_logits_bias,
+                self._temperature,
+                self._top_p,
+                sample_offset=model._ar_sample_offset,
+            )
         )
 
     def prefill_step(
@@ -382,6 +466,7 @@ class FlashInferDecode:
         self._p_vpm_buf.copy_(visual_pos_masks)
         for buf, t in zip(self._p_deep_bufs, deepstack_image_embeds, strict=True):
             buf.copy_(t)
+        self.model._bump_sample_offset()
         self._set_active(True)
         try:
             self._p_graph.replay()
@@ -408,7 +493,13 @@ class FlashInferDecode:
         from flashdrive.a2super import _sample_with_bias
 
         self._out_buf.copy_(
-            _sample_with_bias(logits, model._ar_logits_bias, self._temperature, self._top_p)
+            _sample_with_bias(
+                logits,
+                model._ar_logits_bias,
+                self._temperature,
+                self._top_p,
+                sample_offset=model._ar_sample_offset,
+            )
         )
 
     def capture(self, temperature: float, top_p: float, compile_mode: str | None = None) -> None:
@@ -564,6 +655,7 @@ class FlashInferDecode:
         self._token_buf.copy_(token)
         self._slot_buf.fill_(slot)
         self._update_length(slot + 1)
+        self.model._bump_sample_offset()
         self._set_active(True)
         try:
             self._graph.replay()
