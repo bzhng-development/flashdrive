@@ -513,6 +513,9 @@ class A2SuperMixin:
                 self._fi.setup_stream(self.max_cache_len)
             self._first_prefill(input_ids, attention_mask, pixel_values, image_grid_thw)
             self._finalize_norm_quant()
+            from flashdrive.fp4_linear import finalize_fp4_calibration
+
+            finalize_fp4_calibration(self)
             self._shift_streaming_kv_cache()
             return (None, None, None) if return_extra else (None, None)
 

@@ -251,6 +251,12 @@ def main() -> None:
         help="FP8 path: sgl-kernel per-row scaled GEMM (sglang's B300 path), "
         "or torchao dynamic per-tensor (works without sgl-kernel).",
     )
+    parser.add_argument(
+        "--fp4-vlm",
+        action="store_true",
+        help="NVFP4 W4A4 VLM decoder linears (flashinfer cutlass mm_fp4); "
+        "input scales calibrate on the window-0 prefill. Overrides --fp8-vlm.",
+    )
     args = parser.parse_args()
 
     torch_compile = None if args.torch_compile.lower() == "none" else args.torch_compile
@@ -261,7 +267,12 @@ def main() -> None:
     if cache_steps and not args.optimized:
         parser.error("--cache-steps requires --optimized (euler_with_cache lives in FlashDrive).")
 
-    if args.fp8_vlm and args.fp8_backend == "sglk":
+    if args.fp4_vlm:
+        from flashdrive.fp4_linear import quantize_vlm_fp4
+
+        swapped = quantize_vlm_fp4(model)
+        logger.info("VLM decoder layers quantized to NVFP4 W4A4 (%d).", swapped)
+    elif args.fp8_vlm and args.fp8_backend == "sglk":
         from flashdrive.fp8_linear import quantize_vlm_fp8
 
         swapped = quantize_vlm_fp8(model)
