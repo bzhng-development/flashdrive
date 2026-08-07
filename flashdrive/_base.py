@@ -35,6 +35,23 @@ _RolloutOutput = (
 class FlashDriveBaseMixin:
     """Feature-agnostic FlashDrive machinery shared by all rollouts."""
 
+    # ==================== Release adapter surface ====================
+    # Alpamayo 1 / 1.5 expose the expert LM and action modules directly on the
+    # model; other releases (Alpamayo 2 Super) nest them differently and
+    # override these hooks.
+
+    @property
+    def expert_lm(self) -> torch.nn.Module:
+        """The expert's transformer (the module called with the shared KV cache)."""
+        return self.expert
+
+    @property
+    def _expert_non_causal(self) -> bool:
+        return self.config.expert_non_causal_attention
+
+    def _extract_text_tokens(self, output_ids: torch.Tensor) -> dict[str, np.ndarray]:
+        return extract_text_tokens(self.tokenizer, output_ids)
+
     def setup_rollout(self) -> None:
         """Patch the backbone and initialize the rollout's shared state.
 
@@ -131,7 +148,7 @@ class FlashDriveBaseMixin:
             )
         action_noise = self._action_noise
 
-        expert_kwargs = {"is_causal": False} if self.config.expert_non_causal_attention else {}
+        expert_kwargs = {"is_causal": False} if self._expert_non_causal else {}
         action_dims = self.action_space.get_action_space_dims()
         sample_kwargs = dict(diffusion_kwargs or {})
         cached_euler = sample_kwargs.get("int_method") == "euler_with_cache"
@@ -142,7 +159,7 @@ class FlashDriveBaseMixin:
                 if action_embeds.dim() == 2:
                     action_embeds = action_embeds.view(x.shape[0], num_action_tokens, -1)
 
-                hidden = self.expert(
+                hidden = self.expert_lm(
                     inputs_embeds=action_embeds,
                     position_ids=b["position_ids"],
                     past_key_values=self._past_key_values,
@@ -238,7 +255,7 @@ class FlashDriveBaseMixin:
         )
 
         if return_extra:
-            extra = extract_text_tokens(self.tokenizer, output_ids)
+            extra = self._extract_text_tokens(output_ids)
             for key in extra:
                 extra[key] = np.broadcast_to(
                     np.array(extra[key]).reshape(batch_size, 1, 1),

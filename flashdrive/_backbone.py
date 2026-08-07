@@ -15,7 +15,6 @@ import torch.nn.functional as F
 import transformers.cache_utils as cache_utils
 import transformers.models.qwen3_vl.modeling_qwen3_vl as qwen3vl
 from transformers import PretrainedConfig
-from transformers.integrations.sdpa_attention import sdpa_attention_forward
 from transformers.masking_utils import create_causal_mask
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.models.qwen3_vl.configuration_qwen3_vl import (
@@ -224,8 +223,10 @@ class Qwen3VLTextAttention(qwen3vl.Qwen3VLTextAttention):
     (padded) position table, which is what lets the streaming KV shift work.
     """
 
-    # Class default; setup_expert_fusion sets the instance attribute to True.
+    # Class defaults; setup_expert_fusion / FlashInferDecode.install set the
+    # instance attributes.
     fuse_qkv = False
+    _fi_ctx = None
 
     def forward(
         self,
@@ -253,6 +254,8 @@ class Qwen3VLTextAttention(qwen3vl.Qwen3VLTextAttention):
         cos, sin = position_embeddings
         cos_q, sin_q = cos[:, cache_position, :], sin[:, cache_position, :]
 
+        raw_key_states, raw_value_states = key_states, value_states
+
         # Store the un-roped keys and values in cache
         if past_key_values is not None:
             cache_kwargs = {"cache_position": cache_position}
@@ -260,23 +263,47 @@ class Qwen3VLTextAttention(qwen3vl.Qwen3VLTextAttention):
                 key_states, value_states, self.layer_idx, cache_kwargs
             )
 
+        # flashinfer fast path (CoT decode / expert diffusion step):
+        # length-limited GQA attention over the roped-K/V scratches — no mask,
+        # no repeat_kv, no full-cache re-rope.
+        fi_ctx = self._fi_ctx
+        if (
+            fi_ctx is not None
+            and fi_ctx.active
+            and hidden_states.shape[0] == 1
+            and hidden_states.shape[1] == fi_ctx.q_len
+        ):
+            q_roped = apply_rotary_pos_emb_single(query_states, cos_q, sin_q)
+            k_roped_cur = apply_rotary_pos_emb_single(raw_key_states, cos_q, sin_q)
+            attn_output = fi_ctx.attend(q_roped, k_roped_cur, raw_value_states, cache_position)
+            return self.o_proj(attn_output), None
+
         query_states = apply_rotary_pos_emb_single(query_states, cos_q, sin_q)
         key_states = apply_rotary_pos_emb_single(key_states, cos, sin)
 
-        attn_output, attn_weights = sdpa_attention_forward(
-            self,
+        # GQA-native SDPA. transformers' sdpa glue only uses enable_gqa when no
+        # attention mask is given; FlashDrive always passes one, which routed
+        # every call through a repeat_kv materialization of the whole cache plus
+        # a prefill-tiled fmha kernel — the dominant decode cost at batch 1.
+        # Every FlashDrive path provides an explicit additive mask (or, maskless
+        # with q=1, attends everything), so is_causal is always False here.
+        if attention_mask is not None and attention_mask.ndim == 4:
+            attention_mask = attention_mask[:, :, :, : key_states.shape[-2]]
+        attn_output = F.scaled_dot_product_attention(
             query_states,
             key_states,
             value_states,
-            attention_mask,
-            dropout=0.0 if not self.training else self.attention_dropout,
-            scaling=self.scaling,
-            **kwargs,
+            attn_mask=attention_mask,
+            dropout_p=0.0 if not self.training else self.attention_dropout,
+            scale=self.scaling,
+            is_causal=False,
+            enable_gqa=True,
         )
+        attn_output = attn_output.transpose(1, 2).contiguous()
 
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         attn_output = self.o_proj(attn_output)
-        return attn_output, attn_weights
+        return attn_output, None
 
 
 @_drop_in

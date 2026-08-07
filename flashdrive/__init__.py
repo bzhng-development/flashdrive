@@ -67,6 +67,31 @@ _EXTENDED_VISION_RANGES = {
     Alpamayo1_5: True,
 }
 
+# Alpamayo 2 Super support is optional: its package is not a FlashDrive
+# dependency, and its rollout composes a different mixin stack (AR decode, no
+# PARO / DFlash companions). Camera-id + frame-num labels sit between its
+# vision blocks, so it uses extended ranges and a 6-view streaming layout.
+try:
+    from alpamayo2_super.models.alpamayo2_super import Alpamayo2Super
+
+    from flashdrive.a2super import A2SuperMixin, ARDecodeMixin
+
+    _EXTENDED_VISION_RANGES[Alpamayo2Super] = True
+    _A2SUPER_NUM_VIEWS = 6
+
+    class FlashDriveA2SuperMixin(
+        A2SuperMixin,
+        FlashDriveBaseMixin,
+        TorchCompileMixin,
+        StreamingMixin,
+        ARDecodeMixin,
+        ExpertFusionMixin,
+    ):
+        """FlashDrive stack for Alpamayo 2 Super (bf16, AR decode)."""
+
+except ImportError:
+    Alpamayo2Super = None
+
 
 def resolve_model_class(model_path: str) -> type:
     """Resolve the Alpamayo model class from a checkpoint's ``model_type``."""
@@ -88,12 +113,16 @@ def from_pretrained(
     model_path: str,
     device: str | torch.device = "cuda",
     torch_compile: str | None = "max-autotune",
+    optimized: bool | None = None,
 ) -> torch.nn.Module:
     """Load an Alpamayo model from ``model_path`` — optimized FlashDrive or original.
 
     A ``z-lab`` checkpoint loads the full FlashDrive stack, fetching its ``-PARO``
     / ``-DFlash`` companions by suffix; an upstream ``nvidia`` checkpoint loads
-    the original model. Either way the Alpamayo release is resolved from the
+    the original model. ``optimized`` overrides that org-prefix heuristic —
+    Alpamayo 2 Super has no z-lab release, so its FlashDrive stack (streaming +
+    AR decode + fusion + compile, bf16) loads from the upstream checkpoint with
+    ``optimized=True``. Either way the Alpamayo release is resolved from the
     checkpoint's config and the model runs on sdpa (no flash-attn).
     ``torch_compile`` sets the compile mode for the rollout's primitives
     (``None`` = eager); it is ignored for the original model.
@@ -105,10 +134,36 @@ def from_pretrained(
     model_cls = resolve_model_class(model_path)
     model_cls._supports_sdpa = True
     config = model_cls.config_class.from_pretrained(model_path)
+    # The Alpamayo 2 Super release config ships an empty ``_name_or_path``; its
+    # tokenizer/processor resolution reads it, so pin it to the load path.
+    config._name_or_path = model_path
     config.attn_implementation = config._attn_implementation = "sdpa"
     model = model_cls.from_pretrained(model_path, config=config, dtype=torch.bfloat16)
     model = model.to(device).eval()
-    if not _is_optimized(model_path):
+    if optimized is None:
+        optimized = _is_optimized(model_path)
+    if not optimized:
+        return model
+
+    if Alpamayo2Super is not None and model_cls is Alpamayo2Super:
+        model.__class__ = type(
+            f"FlashDrive{model_cls.__name__}", (FlashDriveA2SuperMixin, model_cls), {}
+        )
+        model.setup_rollout()
+        model.setup_torch_compile(torch_compile)
+        model.setup_streaming(
+            extended_vision_ranges=_EXTENDED_VISION_RANGES[model_cls],
+            num_views=_A2SUPER_NUM_VIEWS,
+        )
+        model.setup_ardecode()
+        model.setup_expert_fusion()
+        model.setup_backbone_fusion()
+        try:
+            model.setup_flashinfer_decode()
+        except ImportError:
+            logging.getLogger(__name__).info(
+                "flashinfer not installed; CoT decode uses the compiled sdpa path."
+            )
         return model
 
     model.__class__ = type(f"FlashDrive{model_cls.__name__}", (FlashDriveMixin, model_cls), {})

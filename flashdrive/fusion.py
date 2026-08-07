@@ -33,25 +33,39 @@ class FusedLinear(nn.Module):
         return torch.split(F.linear(x, self.weight, self.bias), self.output_sizes, dim=-1)
 
 
+def fuse_layers(layers) -> None:
+    """Fuse each decoder layer's q/k/v and gate/up projections in place.
+
+    Idempotent: each ``FusedLinear`` replaces the projections it was built from,
+    and the module's fuse flag is flipped. Requires the fuse-aware forwards from
+    the patched backbone classes.
+    """
+    for layer in layers:
+        attn = layer.self_attn
+        if not attn.fuse_qkv:
+            attn.qkv_proj = FusedLinear(attn.q_proj, attn.k_proj, attn.v_proj)
+            del attn.q_proj, attn.k_proj, attn.v_proj
+            attn.fuse_qkv = True
+
+        mlp = layer.mlp
+        if not mlp.fuse_gate_up:
+            mlp.gate_up_proj = FusedLinear(mlp.gate_proj, mlp.up_proj)
+            del mlp.gate_proj, mlp.up_proj
+            mlp.fuse_gate_up = True
+
+
 class ExpertFusionMixin:
     """FlashDrive expert-fusion behaviour (fused q/k/v and gate/up projections)."""
 
     def setup_expert_fusion(self) -> None:
-        """Fuse the action expert's q/k/v and gate/up projections for fewer GEMM launches.
+        """Fuse the action expert's projections for fewer GEMM launches."""
+        fuse_layers(self.expert_lm.layers)
 
-        In-place and idempotent: each ``FusedLinear`` replaces the projections it
-        was built from, and the module's fuse flag is flipped. Requires the
-        backbone patched by ``setup_rollout`` (the fuse-aware forwards).
+    def setup_backbone_fusion(self) -> None:
+        """Fuse the VLM language model's projections too.
+
+        Only for rollouts whose VLM linears stay bf16 ``nn.Linear`` (Alpamayo 2
+        Super); the W4A8-quantized VLM path replaces its linears with Marlin
+        modules, which fuse at the checkpoint level instead.
         """
-        for layer in self.expert.layers:
-            attn = layer.self_attn
-            if not attn.fuse_qkv:
-                attn.qkv_proj = FusedLinear(attn.q_proj, attn.k_proj, attn.v_proj)
-                del attn.q_proj, attn.k_proj, attn.v_proj
-                attn.fuse_qkv = True
-
-            mlp = layer.mlp
-            if not mlp.fuse_gate_up:
-                mlp.gate_up_proj = FusedLinear(mlp.gate_proj, mlp.up_proj)
-                del mlp.gate_proj, mlp.up_proj
-                mlp.fuse_gate_up = True
+        fuse_layers(self.vlm.model.language_model.layers)

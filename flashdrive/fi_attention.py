@@ -1,0 +1,401 @@
+"""flashinfer-backed decode attention for FlashDrive (sglang-style).
+
+At batch 1 with an additive mask, torch has no fast GQA decode path: transformers'
+sdpa glue repeat_kv-materializes the whole cache and lands in a prefill-tiled
+sm80 fmha kernel, and the streaming design re-ropes the full key cache every
+token. `FlashInferDecode` replaces all of that for the CoT decode:
+
+* per-layer roped-K / V scratches in flashinfer's page layout (page_size=1),
+  re-roped ONCE per window instead of once per token;
+* a `BatchDecodeWithPagedKVCacheWrapper` in CUDA-graph mode — the attended
+  length lives in device buffers (no mask), updated between replays;
+* one manually captured CUDA graph for the whole decode step (embed -> 64
+  layers -> lm_head -> sample), replayed per token.
+
+The patched `Qwen3VLTextAttention.forward` diverts to `attend_decode` when its
+layer has an active `_fi_ctx`; prefill, the expert, and every non-a2 path keep
+the sdpa route.
+"""
+
+import logging
+from typing import Any
+
+import torch
+
+logger = logging.getLogger(__name__)
+
+_WORKSPACE_BYTES = 128 * 1024 * 1024
+
+
+class _LayerContext:
+    """Per-attention-layer handle onto the shared fast-attention state.
+
+    ``q_len`` selects the flavor: 1 = VLM CoT decode (BatchDecode wrapper),
+    ``num_action_tokens`` = expert diffusion step (BatchPrefill wrapper,
+    replanned per window). Both share the roped-K/V scratches — the expert
+    attends the VLM cache by construction (same KV geometry, same layers).
+    """
+
+    def __init__(self, shared: "FlashInferDecode", layer_idx: int, q_len: int) -> None:
+        self.shared = shared
+        self.layer_idx = layer_idx
+        self.q_len = q_len
+        self.active = False
+
+    def attend(
+        self,
+        q_roped: torch.Tensor,  # (1, num_qo_heads, q_len, head_dim)
+        k_roped_cur: torch.Tensor,  # (1, num_kv_heads, q_len, head_dim)
+        v_cur: torch.Tensor,  # (1, num_kv_heads, q_len, head_dim)
+        cache_position: torch.Tensor,  # (q_len,)
+    ) -> torch.Tensor:
+        """Write the current tokens' roped K / V into the scratches and attend
+        the planned pages. Returns (1, q_len, num_qo_heads * head_dim)."""
+        shared = self.shared
+        k_scratch, v_scratch = shared.k_scratch[self.layer_idx], shared.v_scratch[self.layer_idx]
+        # The expert's action_in_proj emits fp32 under autocast; the scratches
+        # and kernels are bf16, so cast at the boundary.
+        dtype = k_scratch.dtype
+        # Scratch layout: (num_pages, page_size=1, H, D); write the q_len pages.
+        # (1, H, q_len, D) -> (q_len, 1, H, D) so dim 0 indexes pages.
+        k_scratch.index_copy_(0, cache_position, k_roped_cur.permute(2, 0, 1, 3).to(dtype))
+        v_scratch.index_copy_(0, cache_position, v_cur.permute(2, 0, 1, 3).to(dtype))
+        if self.q_len == 1:
+            out = shared.wrapper.run(q_roped[:, :, 0].to(dtype), (k_scratch, v_scratch))
+        else:
+            out = shared.expert_wrapper.run(
+                q_roped[0].permute(1, 0, 2).to(dtype), (k_scratch, v_scratch)
+            )
+        return out.reshape(1, self.q_len, -1)
+
+
+class FlashInferDecode:
+    """Shared decode-attention state + the captured decode-step graph."""
+
+    def __init__(self, model: torch.nn.Module) -> None:
+        import flashinfer
+
+        self.model = model
+        self.flashinfer = flashinfer
+        device = next(model.parameters()).device
+        self.device = device
+
+        text_config = model.vlm.config.get_text_config(decoder=True)
+        self.num_layers = text_config.num_hidden_layers
+        self.num_qo_heads = text_config.num_attention_heads
+        self.num_kv_heads = text_config.num_key_value_heads
+        self.head_dim = getattr(
+            text_config, "head_dim", text_config.hidden_size // self.num_qo_heads
+        )
+
+        self.layer_contexts: list[_LayerContext] = []
+        self.k_scratch: torch.Tensor | None = None
+        self.v_scratch: torch.Tensor | None = None
+        self.wrapper = None
+        self._graph: torch.cuda.CUDAGraph | None = None
+        self._rope_cache: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    # ============================ Wiring ============================
+
+    def install(self) -> None:
+        """Attach layer contexts: VLM decoder layers (decode flavor) and the
+        expert LM layers (diffusion-step flavor, same shared scratches)."""
+        for idx, layer in enumerate(self.model.vlm.model.language_model.layers):
+            ctx = _LayerContext(self, idx, q_len=1)
+            layer.self_attn._fi_ctx = ctx
+            self.layer_contexts.append(ctx)
+        self.expert_contexts: list[_LayerContext] = []
+        num_action_tokens = self.model.num_action_tokens
+        for idx, layer in enumerate(self.model.expert_lm.layers):
+            ctx = _LayerContext(self, idx, q_len=num_action_tokens)
+            layer.self_attn._fi_ctx = ctx
+            self.expert_contexts.append(ctx)
+
+    def _set_active(self, active: bool) -> None:
+        for ctx in self.layer_contexts:
+            ctx.active = active
+
+    def _set_expert_active(self, active: bool) -> None:
+        for ctx in self.expert_contexts:
+            ctx.active = active
+
+    # ============================ Stream setup ============================
+
+    def setup_stream(self, max_cache_len: int) -> None:
+        """Allocate scratches/buffers and plan the wrapper for this stream."""
+        import flashinfer
+
+        device = self.device
+        self.max_cache_len = max_cache_len
+        shape = (max_cache_len, 1, self.num_kv_heads, self.head_dim)
+        self.k_scratch = torch.zeros(self.num_layers, *shape, dtype=torch.bfloat16, device=device)
+        self.v_scratch = torch.zeros(self.num_layers, *shape, dtype=torch.bfloat16, device=device)
+
+        self._workspace = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+        self._indptr_buf = torch.tensor([0, max_cache_len], dtype=torch.int32, device=device)
+        self._indices_buf = torch.arange(max_cache_len, dtype=torch.int32, device=device)
+        self._last_page_len_buf = torch.ones(1, dtype=torch.int32, device=device)
+        # Precomputed indptr rows: row n = [0, n], copied into the buffer per step.
+        lengths = torch.arange(max_cache_len + 1, dtype=torch.int32, device=device)
+        self._indptr_table = torch.stack([torch.zeros_like(lengths), lengths], dim=1)
+
+        # Tensor-core decode path: the CUDA-cores kernel requires run-time
+        # lengths to match plan(), while the tensor-core kernel reads lengths
+        # from the device buffers — the only variant compatible with replaying
+        # one captured graph across growing KV lengths (and the faster one for
+        # GQA group 8 anyway).
+        self.wrapper = self.flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+            self._workspace,
+            kv_layout="NHD",
+            use_cuda_graph=True,
+            use_tensor_cores=True,
+            paged_kv_indptr_buffer=self._indptr_buf,
+            paged_kv_indices_buffer=self._indices_buf,
+            paged_kv_last_page_len_buffer=self._last_page_len_buf,
+        )
+        self.wrapper.plan(
+            self._indptr_buf,
+            self._indices_buf,
+            self._last_page_len_buf,
+            self.num_qo_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            1,  # page_size
+            data_type=torch.bfloat16,
+            q_data_type=torch.bfloat16,
+        )
+        self._graph = None
+
+        # Expert wrapper: BatchPrefill over the same pages. Its kv length is
+        # constant within a window, so it is REPLANNED once per window before
+        # replaying the captured action graph (plan writes into stable device
+        # buffers the captured kernels read; verified exact for all lengths —
+        # device-side length variation alone silently corrupts this kernel).
+        expert_config = self.model.expert_lm.config
+        self._e_num_qo_heads = expert_config.num_attention_heads
+        num_action_tokens = self.model.num_action_tokens
+        self._e_qo_indptr = torch.tensor([0, num_action_tokens], dtype=torch.int32, device=device)
+        self._e_kv_indptr = torch.tensor([0, max_cache_len], dtype=torch.int32, device=device)
+        self._e_last_page_len = torch.ones(1, dtype=torch.int32, device=device)
+        self._e_workspace = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+        self.expert_wrapper = self.flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            self._e_workspace,
+            kv_layout="NHD",
+            use_cuda_graph=True,
+            qo_indptr_buf=self._e_qo_indptr,
+            paged_kv_indptr_buf=self._e_kv_indptr,
+            paged_kv_indices_buf=self._indices_buf,
+            paged_kv_last_page_len_buf=self._e_last_page_len,
+        )
+        self._plan_expert(max_cache_len)
+        self._a_graph = None
+        self._a_signature = None
+
+    def refresh_scratches(self) -> None:
+        """Re-rope the whole key cache into the scratches (once per window).
+
+        Slot positions are fixed within a window, so the roped keys only change
+        when the streaming shift moves frames — never during decode.
+        """
+        from flashdrive._backbone import apply_rotary_pos_emb_single
+
+        language_model = self.model.vlm.model.language_model
+        position_ids = self.model.streaming_position_ids
+        if self._rope_cache is None:
+            probe = torch.empty(1, dtype=torch.bfloat16, device=self.device)
+            self._rope_cache = language_model.rotary_emb(probe, position_ids)
+        cos, sin = self._rope_cache
+
+        for idx, layer in enumerate(self.model._past_key_values.layers):
+            keys = layer.keys[:1]  # (1, H, L, D), un-roped
+            roped = apply_rotary_pos_emb_single(keys, cos, sin)
+            self.k_scratch[idx].copy_(roped[0].permute(1, 0, 2).unsqueeze(1))
+            self.v_scratch[idx].copy_(layer.values[0].permute(1, 0, 2).unsqueeze(1))
+
+    # ============================ Captured decode step ============================
+
+    def _step_body(self) -> None:
+        """One eager decode step over the fast attention path (captured)."""
+        model = self.model
+        language_model = model.vlm.model.language_model
+        inputs_embeds = language_model.embed_tokens(self._token_buf)
+        output = language_model(
+            inputs_embeds=inputs_embeds,
+            position_ids=model.streaming_position_ids,
+            attention_mask=None,
+            past_key_values=model._past_key_values,
+            cache_position=self._slot_buf,
+            use_cache=True,
+        )
+        logits = model.vlm.lm_head(output.last_hidden_state[:, -1])
+        from flashdrive.a2super import _sample_with_bias
+
+        self._out_buf.copy_(
+            _sample_with_bias(logits, model._ar_logits_bias, self._temperature, self._top_p)
+        )
+
+    def capture(self, temperature: float, top_p: float, compile_mode: str | None = None) -> None:
+        """Warm up and capture the decode-step graph (once per stream).
+
+        With ``compile_mode``, the step body is torch.compile'd first (no
+        inductor cudagraphs — the flashinfer call graph-breaks, which is fine)
+        so the eager glue between GEMVs fuses, then the compiled callable is
+        captured into the manual graph.
+        """
+        device = self.device
+        self._temperature = temperature
+        self._top_p = top_p
+        self._token_buf = torch.zeros(1, 1, dtype=torch.long, device=device)
+        self._slot_buf = torch.zeros(1, dtype=torch.long, device=device)
+        self._out_buf = torch.zeros(1, 1, dtype=torch.long, device=device)
+
+        runner = self._step_body
+        if compile_mode is not None:
+            mode = "max-autotune-no-cudagraphs" if "max-autotune" in compile_mode else compile_mode
+            runner = torch.compile(self._step_body, mode=mode)
+
+        self._set_active(True)
+        try:
+            # Scratch state is restored by the next refresh; the warmup slot
+            # write lands in padding (last slot) to keep real slots clean.
+            self._slot_buf.fill_(self.max_cache_len - 1)
+            self._update_length(self.max_cache_len)
+            for _ in range(3 if compile_mode is not None else 1):
+                runner()
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                runner()
+            self._graph = graph
+        finally:
+            self._set_active(False)
+
+    def _update_length(self, kv_len: int) -> None:
+        self._indptr_buf.copy_(self._indptr_table[kv_len])
+
+    # ============================ Expert action graph ============================
+
+    def _plan_expert(self, kv_len: int) -> None:
+        self._e_kv_indptr.copy_(self._indptr_table[kv_len])
+        self.expert_wrapper.plan(
+            self._e_qo_indptr,
+            self._e_kv_indptr,
+            self._indices_buf,
+            self._e_last_page_len,
+            self._e_num_qo_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            1,  # page_size
+            causal=False,
+            q_data_type=torch.bfloat16,
+            kv_data_type=torch.bfloat16,
+        )
+
+    def _action_body(self) -> None:
+        """The full action-expert diffusion sampling (captured once per stream)."""
+        from flashdrive.diffusion import euler_with_cache
+
+        model = self.model
+        num_action_tokens = model.num_action_tokens
+        action_dims = model.action_space.get_action_space_dims()
+
+        def step_fn(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            action_embeds = model.action_in_proj(x, t)
+            if action_embeds.dim() == 2:
+                action_embeds = action_embeds.view(x.shape[0], num_action_tokens, -1)
+            hidden = model.expert_lm(
+                inputs_embeds=action_embeds,
+                position_ids=model.streaming_position_ids,
+                past_key_values=model._past_key_values,
+                cache_position=self._a_cache_position,
+                # The fi layers never read a mask; a dummy skips the per-step
+                # (1, 1, q, max_cache_len) causal-mask construction.
+                streaming_attention_mask=self._a_dummy_mask,
+                use_cache=True,
+            ).last_hidden_state[:, -num_action_tokens:]
+            return model.action_out_proj(hidden).view(-1, *action_dims)
+
+        result = euler_with_cache(
+            model.diffusion,
+            noise=self._a_noise,
+            batch_size=1,
+            step_fn=step_fn,
+            device=self.device,
+            cache_steps=self._a_cache_steps,
+            inference_step=self._a_inference_step,
+        )
+        self._a_out.copy_(result)
+
+    def run_action(
+        self,
+        cache_position: torch.Tensor,
+        diffusion_kwargs: dict | None,
+        compile_mode: str | None,
+    ) -> torch.Tensor:
+        """Replan for this window's action span and replay the action graph."""
+        model = self.model
+        diffusion_kwargs = dict(diffusion_kwargs or {})
+        signature = (
+            diffusion_kwargs.get("inference_step", model.diffusion.num_inference_steps),
+            tuple(diffusion_kwargs.get("cache_steps", ())),
+        )
+
+        action_start = int(cache_position[0])
+        self._plan_expert(action_start + model.num_action_tokens)
+
+        if self._a_graph is None:
+            self._a_inference_step, cache_steps = signature[0], list(signature[1])
+            self._a_cache_steps = cache_steps
+            self._a_signature = signature
+            self._a_cache_position = cache_position.clone()
+            action_dims = model.action_space.get_action_space_dims()
+            self._a_noise = torch.empty(
+                1, *action_dims, dtype=torch.bfloat16, device=self.device
+            )
+            self._a_out = torch.empty_like(self._a_noise)
+            self._a_dummy_mask = torch.zeros(1, 1, 1, 1, dtype=torch.bfloat16, device=self.device)
+            # Pre-allocate the velocity cache so no allocation lands mid-capture.
+            model.diffusion._cached_velocity = torch.empty_like(self._a_noise)
+
+            runner = self._action_body
+            if compile_mode is not None:
+                mode = "max-autotune-no-cudagraphs" if "max-autotune" in compile_mode else compile_mode
+                runner = torch.compile(self._action_body, mode=mode)
+            self._a_noise.normal_()
+            self._set_expert_active(True)
+            try:
+                for _ in range(3 if compile_mode is not None else 1):
+                    runner()
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    runner()
+                self._a_graph = graph
+            finally:
+                self._set_expert_active(False)
+        elif signature != self._a_signature:
+            raise ValueError(
+                f"diffusion_kwargs changed after capture: {signature} != {self._a_signature}"
+            )
+
+        self._a_cache_position.copy_(cache_position)
+        self._a_noise.normal_()
+        self._set_expert_active(True)
+        try:
+            self._a_graph.replay()
+        finally:
+            self._set_expert_active(False)
+        return self._a_out.clone()
+
+    def step(self, token: torch.Tensor, slot: int) -> torch.Tensor:
+        """Replay the decode step: write `token`'s KV at `slot`, attend slots
+        [0, slot], sample the next token."""
+        self._token_buf.copy_(token)
+        self._slot_buf.fill_(slot)
+        self._update_length(slot + 1)
+        self._set_active(True)
+        try:
+            self._graph.replay()
+        finally:
+            self._set_active(False)
+        return self._out_buf
