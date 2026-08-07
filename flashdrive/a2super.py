@@ -511,17 +511,12 @@ class A2SuperMixin:
             )
             if getattr(self, "_fi", None) is not None:
                 self._fi.setup_stream(self.max_cache_len)
-            if getattr(self, "_fp4_hooks", None):
-                # Tune GEMM tactics at the real prefill shapes while the
-                # calibration pass runs; tactics cache per shape bucket.
-                from flashinfer.autotuner import autotune
-
-                with autotune(True):
-                    self._first_prefill(
-                        input_ids, attention_mask, pixel_values, image_grid_thw
-                    )
-            else:
-                self._first_prefill(input_ids, attention_mask, pixel_values, image_grid_thw)
+            # NB: do NOT wrap this prefill in flashinfer autotune(True) — the
+            # tuner profile-runs tactics against the live pass, corrupting the
+            # window-0 KV prefix every later window attends to (measured: NaN
+            # minADE + degenerate 2s windows). Tuned tactics need an offline
+            # warmup on dummy tensors if ever revisited.
+            self._first_prefill(input_ids, attention_mask, pixel_values, image_grid_thw)
             self._finalize_norm_quant()
             from flashdrive.fp4_linear import finalize_fp4_calibration
 

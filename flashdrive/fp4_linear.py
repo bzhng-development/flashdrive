@@ -24,6 +24,9 @@ _FP4_GLOBAL = 448.0 * 6.0
 # instead of the window-0 static calibration: removes outlier clipping at
 # ~0.5ms/token, for isolating static-scale error from intrinsic fp4 noise.
 _DYNAMIC_ACT_SCALE = os.environ.get("FLASHDRIVE_FP4_DYNAMIC", "0") == "1"
+# cute-dsl wins M<=64 on the bench, but A/B in the full pipeline before
+# trusting it inside manually captured graphs.
+_CUTEDSL_SMALL_M = os.environ.get("FLASHDRIVE_FP4_CUTEDSL", "1") == "1"
 
 
 class Fp4Linear(nn.Module):
@@ -79,7 +82,7 @@ class Fp4Linear(nn.Module):
         # Swept at our shapes on B300: cute-dsl 61.1us vs cutlass 82.8 per
         # layer-set at M=1; at M=1460 cutlass+autotune wins (360 vs 370).
         # Same weight prep for both, so switch per call on M.
-        backend = "cute-dsl" if x_2d.shape[0] <= 64 else "cutlass"
+        backend = "cute-dsl" if _CUTEDSL_SMALL_M and x_2d.shape[0] <= 64 else "cutlass"
         out = mm_fp4(
             x_fp4,
             self.weight_fp4_t,
