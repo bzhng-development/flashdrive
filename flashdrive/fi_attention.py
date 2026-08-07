@@ -96,15 +96,15 @@ class _LayerContext:
         k_scratch.index_copy_(0, cache_position, k_roped_cur.permute(2, 0, 1, 3).to(dtype))
         v_scratch.index_copy_(0, cache_position, v_cur.permute(2, 0, 1, 3).to(dtype))
         seq_len = q_roped.shape[2]
+        paged = (shared.paged_k[self.layer_idx], shared.paged_v[self.layer_idx])
         if seq_len == 1:
-            out = shared.wrapper.run(
-                q_roped[:, :, 0].to(dtype), (k_scratch, v_scratch), **shared.run_kwargs
-            )
+            out = shared.wrapper.run(q_roped[:, :, 0].to(dtype), paged, **shared.run_kwargs)
         elif seq_len == shared.window_q_len and self.q_len == 1:
             out = shared.prefill_wrapper.run(
-                q_roped[0].permute(1, 0, 2).to(dtype), (k_scratch, v_scratch), **shared.run_kwargs
+                q_roped[0].permute(1, 0, 2).to(dtype), paged, **shared.run_kwargs
             )
         else:
+            # Expert wrapper plans at page_size=1 over the slot-major view.
             out = shared.expert_wrapper.run(
                 q_roped[0].permute(1, 0, 2).to(dtype), (k_scratch, v_scratch), **shared.run_kwargs
             )
@@ -132,12 +132,12 @@ class _LayerContext:
         """
         shared = self.shared
         seq_len = qkv.shape[0]
-        num_pages = shared.max_cache_len
+        num_slots = shared.padded_len
         head_dim = shared.head_dim
         num_kv = shared.num_kv_heads
 
-        k_hot = shared.k_scratch[self.layer_idx].view(num_pages, num_kv, head_dim)
-        v_hot = shared.v_scratch[self.layer_idx].view(num_pages, num_kv, head_dim)
+        k_hot = shared.k_scratch[self.layer_idx].view(num_slots, num_kv, head_dim)
+        v_hot = shared.v_scratch[self.layer_idx].view(num_slots, num_kv, head_dim)
         # HF StaticCache is (B, H, L, D); expose batch 0 as a strided
         # (page, head, D) view — the kernel honors the strides.
         k_cache = cache_layer.keys[0].permute(1, 0, 2)
@@ -160,14 +160,18 @@ class _LayerContext:
         )
 
         q = q_out.view(seq_len, num_q_heads, head_dim)
-        k_scratch = shared.k_scratch[self.layer_idx]
-        v_scratch = shared.v_scratch[self.layer_idx]
+        paged = (shared.paged_k[self.layer_idx], shared.paged_v[self.layer_idx])
         if seq_len == 1:
-            out = shared.wrapper.run(q, (k_scratch, v_scratch), **shared.run_kwargs)
+            out = shared.wrapper.run(q, paged, **shared.run_kwargs)
         elif seq_len == shared.window_q_len and self.q_len == 1:
-            out = shared.prefill_wrapper.run(q, (k_scratch, v_scratch), **shared.run_kwargs)
+            out = shared.prefill_wrapper.run(q, paged, **shared.run_kwargs)
         else:
-            out = shared.expert_wrapper.run(q, (k_scratch, v_scratch), **shared.run_kwargs)
+            # Expert wrapper plans at page_size=1 over the slot-major view.
+            out = shared.expert_wrapper.run(
+                q,
+                (shared.k_scratch[self.layer_idx], shared.v_scratch[self.layer_idx]),
+                **shared.run_kwargs,
+            )
         return out.reshape(1, seq_len, -1)
 
 
@@ -255,28 +259,48 @@ class FlashInferDecode:
 
         device = self.device
         self.max_cache_len = max_cache_len
-        shape = (max_cache_len, 1, self.num_kv_heads, self.head_dim)
+        # Backend: trtllm-gen sweeps both decode (5.9 vs 8.0us/layer) and
+        # streaming prefill (56.5 vs 106.8us/layer) at our shapes, but its
+        # cubins are sm100-family only and want >=16-token pages. The scratch
+        # stays slot-major and contiguous, so 16-token NHD pages are the SAME
+        # bytes — only plan arithmetic and the run() view change.
+        backend = os.environ.get("FLASHDRIVE_ATTN_BACKEND", "auto")
+        if backend == "auto":
+            major = torch.cuda.get_device_capability(device)[0]
+            backend = "trtllm-gen" if major == 10 else "fa2"
+        self.attn_backend = backend
+        ps = self.page_size = 16 if backend == "trtllm-gen" else 1
+        self.padded_len = (max_cache_len + ps - 1) // ps * ps
+        num_pages = self.padded_len // ps
+        shape = (self.padded_len, 1, self.num_kv_heads, self.head_dim)
         self.k_scratch = torch.zeros(self.num_layers, *shape, dtype=torch.bfloat16, device=device)
         self.v_scratch = torch.zeros(self.num_layers, *shape, dtype=torch.bfloat16, device=device)
+        # Paged reinterpret-views handed to the wrappers (writes stay slot-major).
+        paged_shape = (self.num_layers, num_pages, ps, self.num_kv_heads, self.head_dim)
+        self.paged_k = self.k_scratch.view(paged_shape)
+        self.paged_v = self.v_scratch.view(paged_shape)
 
         self._workspace = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
-        self._indptr_buf = torch.tensor([0, max_cache_len], dtype=torch.int32, device=device)
-        self._indices_buf = torch.arange(max_cache_len, dtype=torch.int32, device=device)
-        self._last_page_len_buf = torch.ones(1, dtype=torch.int32, device=device)
-        # Precomputed indptr rows: row n = [0, n], copied into the buffer per step.
+        self._indptr_buf = torch.tensor([0, num_pages], dtype=torch.int32, device=device)
+        self._indices_buf = torch.arange(num_pages, dtype=torch.int32, device=device)
+        self._last_page_len_buf = torch.full((1,), ps, dtype=torch.int32, device=device)
+        # Precomputed per-length rows: indptr row n = [0, ceil(n/ps)] and the
+        # matching last-page length, copied into the device buffers per step.
         lengths = torch.arange(max_cache_len + 1, dtype=torch.int32, device=device)
-        self._indptr_table = torch.stack([torch.zeros_like(lengths), lengths], dim=1)
+        pages_of = (lengths + ps - 1) // ps
+        self._indptr_table = torch.stack([torch.zeros_like(lengths), pages_of], dim=1)
+        self._last_page_table = (lengths - (pages_of - 1).clamp(min=0) * ps).clamp(min=1)
 
         # Tensor-core decode path: the CUDA-cores kernel requires run-time
-        # lengths to match plan(), while the tensor-core kernel reads lengths
-        # from the device buffers — the only variant compatible with replaying
-        # one captured graph across growing KV lengths (and the faster one for
-        # GQA group 8 anyway).
+        # lengths to match plan(), while the tensor-core / trtllm-gen kernels
+        # read lengths from device buffers — the only variants compatible with
+        # replaying one captured graph across growing KV lengths.
         self.wrapper = self.flashinfer.BatchDecodeWithPagedKVCacheWrapper(
             self._workspace,
             kv_layout="NHD",
             use_cuda_graph=True,
             use_tensor_cores=True,
+            backend=backend,
             paged_kv_indptr_buffer=self._indptr_buf,
             paged_kv_indices_buffer=self._indices_buf,
             paged_kv_last_page_len_buffer=self._last_page_len_buf,
@@ -288,7 +312,7 @@ class FlashInferDecode:
             self.num_qo_heads,
             self.num_kv_heads,
             self.head_dim,
-            1,  # page_size
+            ps,
             data_type=torch.bfloat16,
             q_data_type=torch.bfloat16,
         )
@@ -299,12 +323,20 @@ class FlashInferDecode:
         # replaying the captured action graph (plan writes into stable device
         # buffers the captured kernels read; verified exact for all lengths —
         # device-side length variation alone silently corrupts this kernel).
+        # The expert stays on fa2 page_size=1: its non-causal prefix pattern is
+        # unswept on trtllm-gen and its kernel is a few us — not worth the risk.
         expert_config = self.model.expert_lm.config
         self._e_num_qo_heads = expert_config.num_attention_heads
         num_action_tokens = self.model.num_action_tokens
         self._e_qo_indptr = torch.tensor([0, num_action_tokens], dtype=torch.int32, device=device)
         self._e_kv_indptr = torch.tensor([0, max_cache_len], dtype=torch.int32, device=device)
+        self._e_indices_buf = torch.arange(self.padded_len, dtype=torch.int32, device=device)
         self._e_last_page_len = torch.ones(1, dtype=torch.int32, device=device)
+        # Slot-granularity rows [0, n] for the expert's page_size=1 plans.
+        slot_lengths = torch.arange(max_cache_len + 1, dtype=torch.int32, device=device)
+        self._slot_indptr_table = torch.stack(
+            [torch.zeros_like(slot_lengths), slot_lengths], dim=1
+        )
         self.window_q_len = 0  # set when the streaming prefill wrapper is planned
         self._p_graph = None
         self._e_workspace = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
@@ -312,9 +344,10 @@ class FlashInferDecode:
             self._e_workspace,
             kv_layout="NHD",
             use_cuda_graph=True,
+            backend="fa2",
             qo_indptr_buf=self._e_qo_indptr,
             paged_kv_indptr_buf=self._e_kv_indptr,
-            paged_kv_indices_buf=self._indices_buf,
+            paged_kv_indices_buf=self._e_indices_buf,
             paged_kv_last_page_len_buf=self._e_last_page_len,
         )
         self._plan_expert(max_cache_len)
@@ -336,11 +369,12 @@ class FlashInferDecode:
             self._rope_cache = language_model.rotary_emb(probe, position_ids)
         cos, sin = self._rope_cache
 
+        L = self.max_cache_len
         for idx, layer in enumerate(self.model._past_key_values.layers):
             keys = layer.keys[:1]  # (1, H, L, D), un-roped
             roped = apply_rotary_pos_emb_single(keys, cos, sin)
-            self.k_scratch[idx].copy_(roped[0].permute(1, 0, 2).unsqueeze(1))
-            self.v_scratch[idx].copy_(layer.values[0].permute(1, 0, 2).unsqueeze(1))
+            self.k_scratch[idx][:L].copy_(roped[0].permute(1, 0, 2).unsqueeze(1))
+            self.v_scratch[idx][:L].copy_(layer.values[0].permute(1, 0, 2).unsqueeze(1))
 
     # ============================ Captured prefill ============================
 
@@ -360,16 +394,24 @@ class FlashInferDecode:
         device = self.device
 
         self.window_q_len = sum(q_lens)
+        ps = self.page_size
+        pages_per_req = [(end + ps - 1) // ps for end in ends]
         qo_indptr = torch.tensor(
             [0, *torch.tensor(q_lens).cumsum(0).tolist()], dtype=torch.int32, device=device
         )
         kv_indptr = torch.tensor(
-            [0, *torch.tensor(ends).cumsum(0).tolist()], dtype=torch.int32, device=device
+            [0, *torch.tensor(pages_per_req).cumsum(0).tolist()],
+            dtype=torch.int32,
+            device=device,
         )
         kv_indices = torch.cat(
-            [torch.arange(end, dtype=torch.int32, device=device) for end in ends]
+            [torch.arange(n, dtype=torch.int32, device=device) for n in pages_per_req]
         )
-        last_page_len = torch.ones(len(regions), dtype=torch.int32, device=device)
+        last_page_len = torch.tensor(
+            [end - (n - 1) * ps for end, n in zip(ends, pages_per_req)],
+            dtype=torch.int32,
+            device=device,
+        )
 
         # The windowed causal batch needs larger split-kv temporaries.
         self._p_workspace = torch.empty(4 * _WORKSPACE_BYTES, dtype=torch.uint8, device=device)
@@ -377,6 +419,7 @@ class FlashInferDecode:
             self._p_workspace,
             kv_layout="NHD",
             use_cuda_graph=True,
+            backend=self.attn_backend,
             qo_indptr_buf=qo_indptr,
             paged_kv_indptr_buf=kv_indptr,
             paged_kv_indices_buf=kv_indices,
@@ -390,7 +433,7 @@ class FlashInferDecode:
             self.num_qo_heads,
             self.num_kv_heads,
             self.head_dim,
-            1,  # page_size
+            ps,
             causal=True,
             q_data_type=torch.bfloat16,
             kv_data_type=torch.bfloat16,
@@ -537,15 +580,20 @@ class FlashInferDecode:
 
     def _update_length(self, kv_len: int) -> None:
         self._indptr_buf.copy_(self._indptr_table[kv_len])
+        if self.attn_backend == "trtllm-gen":
+            self._last_page_len_buf.copy_(self._last_page_table[kv_len : kv_len + 1])
+            # The trtllm-gen kernel reads per-request lengths from the
+            # wrapper's device buffer, not from indptr/last-page.
+            self.wrapper._kv_lens_buffer[:1].fill_(kv_len)
 
     # ============================ Expert action graph ============================
 
     def _plan_expert(self, kv_len: int) -> None:
-        self._e_kv_indptr.copy_(self._indptr_table[kv_len])
+        self._e_kv_indptr.copy_(self._slot_indptr_table[kv_len])
         self.expert_wrapper.plan(
             self._e_qo_indptr,
             self._e_kv_indptr,
-            self._indices_buf,
+            self._e_indices_buf,
             self._e_last_page_len,
             self._e_num_qo_heads,
             self.num_kv_heads,
