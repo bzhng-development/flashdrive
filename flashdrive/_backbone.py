@@ -271,7 +271,7 @@ class Qwen3VLTextAttention(qwen3vl.Qwen3VLTextAttention):
             fi_ctx is not None
             and fi_ctx.active
             and hidden_states.shape[0] == 1
-            and hidden_states.shape[1] == fi_ctx.q_len
+            and fi_ctx.matches(hidden_states.shape[1])
         ):
             q_roped = apply_rotary_pos_emb_single(query_states, cos_q, sin_q)
             k_roped_cur = apply_rotary_pos_emb_single(raw_key_states, cos_q, sin_q)
@@ -308,18 +308,79 @@ class Qwen3VLTextAttention(qwen3vl.Qwen3VLTextAttention):
 
 @_drop_in
 class Qwen3VLTextMLP(qwen3vl.Qwen3VLTextMLP):
-    """Qwen3VL text MLP with optional fused gate/up projection."""
+    """Qwen3VL text MLP with optional fused gate/up projection and fused SiLU·mul."""
 
-    # Class default; setup_expert_fusion sets the instance attribute to True.
+    # Class defaults; setup_expert_fusion / setup_kernel_fusions set the
+    # instance attributes.
     fuse_gate_up = False
+    fuse_act = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.fuse_gate_up and self.fuse_act:
+            import sgl_kernel
+
+            concat = self.gate_up_proj.forward_concat(x)
+            flat = concat.reshape(-1, concat.shape[-1])
+            fused = sgl_kernel.silu_and_mul(flat).reshape(*concat.shape[:-1], -1)
+            return self.down_proj(fused)
         if self.fuse_gate_up:
             gate, up = self.gate_up_proj(x)
         else:
             gate = self.gate_proj(x)
             up = self.up_proj(x)
         return self.down_proj(self.act_fn(gate) * up)
+
+
+@_drop_in
+class Qwen3VLTextDecoderLayer(qwen3vl.Qwen3VLTextDecoderLayer):
+    """Decoder layer with sgl-kernel norm fusion (opt-in per instance).
+
+    Replaces the eager RMSNorm chains with single-kernel ``rmsnorm`` and fuses
+    the attention residual-add into the post-attention norm
+    (``fused_add_rmsnorm``), both with PDL. Off by default; enabled by the
+    Alpamayo 2 Super setup — the sgl-kernel ops are torch-library ops, so they
+    stay traceable under the compiled prefill.
+    """
+
+    fuse_norms = False
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        if not self.fuse_norms:
+            return super().forward(hidden_states, **kwargs)
+
+        import sgl_kernel
+
+        # The expert enters in fp32 (action_in_proj under autocast); the norm
+        # kernels are bf16/fp16-only, and the projections cast anyway.
+        if hidden_states.dtype not in (torch.bfloat16, torch.float16):
+            hidden_states = hidden_states.to(torch.bfloat16)
+        shape = hidden_states.shape
+        flat = hidden_states.reshape(-1, shape[-1])
+        normed = sgl_kernel.rmsnorm(
+            flat.contiguous(),
+            self.input_layernorm.weight,
+            eps=self.input_layernorm.variance_epsilon,
+            enable_pdl=True,
+        ).reshape(shape)
+
+        attn_out, _ = self.self_attn(hidden_states=normed, **kwargs)
+
+        # fused: attn_out <- norm(attn_out + hidden); hidden <- attn_out + hidden
+        attn_flat = attn_out.reshape(-1, shape[-1]).contiguous()
+        residual = flat.contiguous()
+        sgl_kernel.fused_add_rmsnorm(
+            attn_flat,
+            residual,
+            self.post_attention_layernorm.weight,
+            eps=self.post_attention_layernorm.variance_epsilon,
+            enable_pdl=True,
+        )
+        mlp_out = self.mlp(attn_flat.reshape(shape))
+        return residual.reshape(shape) + mlp_out
 
 
 @_drop_in

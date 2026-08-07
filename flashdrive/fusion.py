@@ -32,6 +32,10 @@ class FusedLinear(nn.Module):
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
         return torch.split(F.linear(x, self.weight, self.bias), self.output_sizes, dim=-1)
 
+    def forward_concat(self, x: torch.Tensor) -> torch.Tensor:
+        """The concatenated projection, for consumers fusing the split away."""
+        return F.linear(x, self.weight, self.bias)
+
 
 def fuse_layers(layers) -> None:
     """Fuse each decoder layer's q/k/v and gate/up projections in place.

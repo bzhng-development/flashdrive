@@ -85,6 +85,24 @@ class ARDecodeMixin:
     device sync per generated token.
     """
 
+    def setup_kernel_fusions(self) -> None:
+        """Enable sgl-kernel norm/act fusions on the VLM and expert layers.
+
+        Single-kernel rmsnorm + fused residual-add norm (both PDL) and fused
+        SiLU·mul in the MLP. No-op if sgl_kernel is unavailable.
+        """
+        import sgl_kernel  # noqa: F401
+
+        from flashdrive.fp8_linear import _register_sglk_fakes
+
+        _register_sglk_fakes()
+        for layers in (self.vlm.model.language_model.layers, self.expert_lm.layers):
+            for layer in layers:
+                layer.fuse_norms = True
+                if layer.mlp.fuse_gate_up:
+                    layer.mlp.fuse_act = True
+        logger.info("sgl-kernel norm/act fusions enabled.")
+
     def setup_flashinfer_decode(self) -> None:
         """Wire the flashinfer decode fast path (sglang-style paged GQA decode).
 
@@ -234,23 +252,38 @@ class ARDecodeMixin:
         device = input_ids.device
         num_input_tokens = self.prefill_seq_length
 
+        fi = getattr(self, "_fi", None)
+        if fi is not None:
+            # The maskless prefill attends the scratches, so they must hold the
+            # shifted prior windows' roped KV before the window runs; the
+            # prefill then writes its own tokens' roped KV as it goes.
+            fi.refresh_scratches()
+
         # Graph outputs are reused buffers: clone every kept token.
-        token = self._ar_prefill(
-            inputs_embeds=inputs_embeds,
-            position_ids=position_ids,
-            cache_position=cache_position,
-            visual_pos_masks=visual_pos_masks,
-            deepstack_image_embeds=deepstack_image_embeds,
-            streaming_attention_mask=streaming_attention_mask,
-            temperature=temperature,
-            top_p=top_p,
-        ).clone()
+        if fi is not None:
+            token = fi.prefill_step(
+                inputs_embeds,
+                visual_pos_masks,
+                deepstack_image_embeds,
+                temperature,
+                top_p,
+                compile_mode=self._torch_compile,
+            ).clone()
+        else:
+            token = self._ar_prefill(
+                inputs_embeds=inputs_embeds,
+                position_ids=position_ids,
+                cache_position=cache_position,
+                visual_pos_masks=visual_pos_masks,
+                deepstack_image_embeds=deepstack_image_embeds,
+                streaming_attention_mask=streaming_attention_mask,
+                temperature=temperature,
+                top_p=top_p,
+            ).clone()
         if timer is not None:
             timer.mark("prefill")
 
-        fi = getattr(self, "_fi", None)
         if fi is not None:
-            fi.refresh_scratches()
             if fi._graph is None:
                 fi.capture(temperature, top_p, compile_mode=self._torch_compile)
 

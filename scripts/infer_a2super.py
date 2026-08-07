@@ -240,9 +240,16 @@ def main() -> None:
     parser.add_argument(
         "--fp8-vlm",
         action="store_true",
-        help="Quantize the VLM decoder layers to dynamic FP8 (torchao, per-row). "
-        "Decode is weight-bandwidth-bound at batch 1, so this targets the 32B "
-        "weight stream; lm_head and the action expert stay bf16.",
+        help="Quantize the VLM decoder layers to dynamic FP8. Decode is "
+        "weight-bandwidth-bound at batch 1, so this targets the 32B weight "
+        "stream; lm_head and the action expert stay bf16.",
+    )
+    parser.add_argument(
+        "--fp8-backend",
+        choices=["sglk", "torchao"],
+        default="sglk",
+        help="FP8 path: sgl-kernel per-row scaled GEMM (sglang's B300 path), "
+        "or torchao dynamic per-tensor (works without sgl-kernel).",
     )
     args = parser.parse_args()
 
@@ -254,7 +261,12 @@ def main() -> None:
     if cache_steps and not args.optimized:
         parser.error("--cache-steps requires --optimized (euler_with_cache lives in FlashDrive).")
 
-    if args.fp8_vlm:
+    if args.fp8_vlm and args.fp8_backend == "sglk":
+        from flashdrive.fp8_linear import quantize_vlm_fp8
+
+        swapped = quantize_vlm_fp8(model)
+        logger.info("VLM decoder layers quantized to per-row FP8 (sgl-kernel, %d).", swapped)
+    elif args.fp8_vlm:
         # Per-tensor scaling: the rowwise-scaled _scaled_mm in torch cu128 hits a
         # CUTLASS sm90-only TMA kernel on sm103; per-tensor routes through cuBLASLt.
         from torchao.quantization import (
@@ -305,6 +317,14 @@ def main() -> None:
         run_inference(sample, model_inputs, log=False)
     logger.info("Warmup completed")
 
+    # nsys steady-state capture: with --capture-range=cudaProfilerApi the
+    # profiler records only the timed windows, skipping load/compile/warmup.
+    import os as _os
+
+    profile_windows = _os.environ.get("FLASHDRIVE_CUDA_PROFILER") == "1"
+    if profile_windows:
+        torch.cuda.profiler.start()
+
     min_ades, latencies = [], []
     for step, model_inputs in enumerate(all_inputs[args.warmup_steps :], args.warmup_steps + 1):
         torch.cuda.synchronize()
@@ -315,6 +335,9 @@ def main() -> None:
         logger.info(
             "Step %d/%d completed | Latency: %.1f ms", step, len(all_inputs), latencies[-1]
         )
+
+    if profile_windows:
+        torch.cuda.profiler.stop()
 
     logger.info("Average MinADE: %.4f", np.mean(min_ades))
     logger.info(

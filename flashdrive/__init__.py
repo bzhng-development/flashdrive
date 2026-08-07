@@ -158,6 +158,17 @@ def from_pretrained(
         model.setup_ardecode()
         model.setup_expert_fusion()
         model.setup_backbone_fusion()
+        import os
+
+        # Measured negative under compile+capture (functionalization copies,
+        # broken inductor fusion regions); opt-in for experimentation only.
+        if os.environ.get("FLASHDRIVE_SGLK_FUSIONS", "0") == "1":
+            try:
+                model.setup_kernel_fusions()
+            except ImportError:
+                logging.getLogger(__name__).info(
+                    "sgl_kernel not installed; norms/activation stay on the compiled path."
+                )
         try:
             model.setup_flashinfer_decode()
         except ImportError:

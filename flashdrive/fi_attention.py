@@ -39,8 +39,14 @@ class _LayerContext:
     def __init__(self, shared: "FlashInferDecode", layer_idx: int, q_len: int) -> None:
         self.shared = shared
         self.layer_idx = layer_idx
-        self.q_len = q_len
+        self.q_len = q_len  # primary flavor: 1 = decode, num_action_tokens = expert
         self.active = False
+
+    def matches(self, seq_len: int) -> bool:
+        if seq_len == self.q_len:
+            return True
+        # VLM contexts also serve the streaming-window prefill.
+        return self.q_len == 1 and seq_len == self.shared.window_q_len
 
     def attend(
         self,
@@ -60,13 +66,20 @@ class _LayerContext:
         # (1, H, q_len, D) -> (q_len, 1, H, D) so dim 0 indexes pages.
         k_scratch.index_copy_(0, cache_position, k_roped_cur.permute(2, 0, 1, 3).to(dtype))
         v_scratch.index_copy_(0, cache_position, v_cur.permute(2, 0, 1, 3).to(dtype))
-        if self.q_len == 1:
-            out = shared.wrapper.run(q_roped[:, :, 0].to(dtype), (k_scratch, v_scratch))
+        seq_len = q_roped.shape[2]
+        if seq_len == 1:
+            out = shared.wrapper.run(
+                q_roped[:, :, 0].to(dtype), (k_scratch, v_scratch), **shared.run_kwargs
+            )
+        elif seq_len == shared.window_q_len and self.q_len == 1:
+            out = shared.prefill_wrapper.run(
+                q_roped[0].permute(1, 0, 2).to(dtype), (k_scratch, v_scratch), **shared.run_kwargs
+            )
         else:
             out = shared.expert_wrapper.run(
-                q_roped[0].permute(1, 0, 2).to(dtype), (k_scratch, v_scratch)
+                q_roped[0].permute(1, 0, 2).to(dtype), (k_scratch, v_scratch), **shared.run_kwargs
             )
-        return out.reshape(1, self.q_len, -1)
+        return out.reshape(1, seq_len, -1)
 
 
 class FlashInferDecode:
@@ -94,6 +107,14 @@ class FlashInferDecode:
         self.wrapper = None
         self._graph: torch.cuda.CUDAGraph | None = None
         self._rope_cache: tuple[torch.Tensor, torch.Tensor] | None = None
+        # PDL between the scratch writes and the attention kernel, when this
+        # flashinfer version's run() supports it.
+        import inspect
+
+        run_params = inspect.signature(
+            flashinfer.BatchDecodeWithPagedKVCacheWrapper.run
+        ).parameters
+        self.run_kwargs = {"enable_pdl": True} if "enable_pdl" in run_params else {}
 
     # ============================ Wiring ============================
 
@@ -177,6 +198,8 @@ class FlashInferDecode:
         self._e_qo_indptr = torch.tensor([0, num_action_tokens], dtype=torch.int32, device=device)
         self._e_kv_indptr = torch.tensor([0, max_cache_len], dtype=torch.int32, device=device)
         self._e_last_page_len = torch.ones(1, dtype=torch.int32, device=device)
+        self.window_q_len = 0  # set when the streaming prefill wrapper is planned
+        self._p_graph = None
         self._e_workspace = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
         self.expert_wrapper = self.flashinfer.BatchPrefillWithPagedKVCacheWrapper(
             self._e_workspace,
@@ -211,6 +234,134 @@ class FlashInferDecode:
             roped = apply_rotary_pos_emb_single(keys, cos, sin)
             self.k_scratch[idx].copy_(roped[0].permute(1, 0, 2).unsqueeze(1))
             self.v_scratch[idx].copy_(layer.values[0].permute(1, 0, 2).unsqueeze(1))
+
+    # ============================ Captured prefill ============================
+
+    def _plan_prefill(self) -> None:
+        """Plan the streaming-prefill wrapper: one bottom-right-aligned causal
+        request per kept region (each view's last frame + the traj/text tail).
+
+        The extended-ranges streaming mask is exactly causal-by-cache-slot
+        (verified combinatorially), so each region's rows attend pages
+        ``[0, region_end)`` with aligned causal — no mask. Region boundaries are
+        fixed per stream: plan once, capture once.
+        """
+        model = self.model
+        regions = [view[-1] for view in model._frame_ranges] + [model._traj_text_range]
+        q_lens = [end - start for start, end in regions]
+        ends = [end for _, end in regions]
+        device = self.device
+
+        self.window_q_len = sum(q_lens)
+        qo_indptr = torch.tensor(
+            [0, *torch.tensor(q_lens).cumsum(0).tolist()], dtype=torch.int32, device=device
+        )
+        kv_indptr = torch.tensor(
+            [0, *torch.tensor(ends).cumsum(0).tolist()], dtype=torch.int32, device=device
+        )
+        kv_indices = torch.cat(
+            [torch.arange(end, dtype=torch.int32, device=device) for end in ends]
+        )
+        last_page_len = torch.ones(len(regions), dtype=torch.int32, device=device)
+
+        # The windowed causal batch needs larger split-kv temporaries.
+        self._p_workspace = torch.empty(4 * _WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+        self.prefill_wrapper = self.flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            self._p_workspace,
+            kv_layout="NHD",
+            use_cuda_graph=True,
+            qo_indptr_buf=qo_indptr,
+            paged_kv_indptr_buf=kv_indptr,
+            paged_kv_indices_buf=kv_indices,
+            paged_kv_last_page_len_buf=last_page_len,
+        )
+        self.prefill_wrapper.plan(
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            last_page_len,
+            self.num_qo_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            1,  # page_size
+            causal=True,
+            q_data_type=torch.bfloat16,
+            kv_data_type=torch.bfloat16,
+        )
+
+    def _prefill_body(self) -> None:
+        """The streaming-window prefill + first-token sample (captured)."""
+        model = self.model
+        language_model = model.vlm.model.language_model
+        output = language_model(
+            inputs_embeds=self._p_embeds_buf,
+            position_ids=model.streaming_position_ids,
+            past_key_values=model._past_key_values,
+            cache_position=model.streaming_cache_position,
+            visual_pos_masks=self._p_vpm_buf,
+            deepstack_visual_embeds=self._p_deep_bufs,
+            # The fi layers never read a mask; a dummy skips causal-mask build.
+            streaming_attention_mask=self._p_dummy_mask,
+            use_cache=True,
+        )
+        logits = model.vlm.lm_head(output.last_hidden_state[:, -1])
+        from flashdrive.a2super import _sample_with_bias
+
+        self._p_out_buf.copy_(
+            _sample_with_bias(logits, model._ar_logits_bias, self._temperature, self._top_p)
+        )
+
+    def prefill_step(
+        self,
+        inputs_embeds: torch.Tensor,
+        visual_pos_masks: torch.Tensor,
+        deepstack_image_embeds: list[torch.Tensor],
+        temperature: float,
+        top_p: float,
+        compile_mode: str | None,
+    ) -> torch.Tensor:
+        """Run the captured streaming prefill; returns the first CoT token."""
+        if self._p_graph is None:
+            self._plan_prefill()
+            self._temperature, self._top_p = temperature, top_p
+            device = self.device
+            self._p_embeds_buf = torch.empty_like(inputs_embeds)
+            self._p_vpm_buf = torch.empty_like(visual_pos_masks)
+            self._p_deep_bufs = [torch.empty_like(t) for t in deepstack_image_embeds]
+            self._p_out_buf = torch.zeros(1, 1, dtype=torch.long, device=device)
+            self._p_dummy_mask = torch.zeros(1, 1, 1, 1, dtype=torch.bfloat16, device=device)
+
+            runner = self._prefill_body
+            if compile_mode is not None:
+                mode = "max-autotune-no-cudagraphs" if "max-autotune" in compile_mode else compile_mode
+                runner = torch.compile(self._prefill_body, mode=mode)
+            self._p_embeds_buf.copy_(inputs_embeds)
+            self._p_vpm_buf.copy_(visual_pos_masks)
+            for buf, t in zip(self._p_deep_bufs, deepstack_image_embeds, strict=True):
+                buf.copy_(t)
+            self._set_active(True)
+            try:
+                for _ in range(3 if compile_mode is not None else 1):
+                    runner()
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    runner()
+                self._p_graph = graph
+            finally:
+                self._set_active(False)
+            return self._p_out_buf
+
+        self._p_embeds_buf.copy_(inputs_embeds)
+        self._p_vpm_buf.copy_(visual_pos_masks)
+        for buf, t in zip(self._p_deep_bufs, deepstack_image_embeds, strict=True):
+            buf.copy_(t)
+        self._set_active(True)
+        try:
+            self._p_graph.replay()
+        finally:
+            self._set_active(False)
+        return self._p_out_buf
 
     # ============================ Captured decode step ============================
 

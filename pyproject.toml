@@ -13,9 +13,8 @@ dependencies = [
   # Runtime deps used directly by the patch code.
   "einops>=0.8.1",
   "numpy>=2.2.0",
-  "torch==2.9.1",
+  "torch>=2.9.1",
   "transformers==4.57.1",
-  "vllm==0.16.0",
   # PhysicalAI-AV dataset interface, imported by scripts/infer.py.
   "physical-ai-av>=0.2.0",
   # Faster HF downloads, opt-in via HF_HUB_ENABLE_HF_TRANSFER=1 (not imported).
@@ -24,6 +23,15 @@ dependencies = [
   # on first use). Pure-Python wheel, so it installs via uv sync.
   "paroquant==0.1.15",
 ]
+
+[project.optional-dependencies]
+# Only the Alpamayo 1 / 1.5 W4A8 (PARO) path needs vllm — for its Marlin GEMM
+# kernels, imported lazily in flashdrive.quantization. vllm 0.16.0 hard-pins
+# torch 2.9.1; keep it out of the default install so the rest of the stack can
+# ride current torch/flashinfer.
+w4a8 = ["vllm==0.16.0"]
+# Alpamayo 2 Super support (release adapter + flashinfer fast path).
+a2super = ["flashinfer-python>=0.6.16", "torchao>=0.14.1"]
 
 [project.urls]
 Repository = "https://github.com/z-lab/flashdrive"
@@ -44,10 +52,11 @@ dev = [
 ]
 
 [tool.uv]
-# The external Alpamayo packages pin torch==2.8.0; override so the project's
-# torch==2.9.1 wins and `uv lock`/`uv sync` resolve cleanly. Targets CUDA 12.8.
+# The external Alpamayo packages pin torch==2.8.0; override so a current torch
+# wins and `uv lock`/`uv sync` resolve cleanly. Installing the w4a8 extra pulls
+# vllm, whose own torch==2.9.1 pin then constrains the resolve.
 override-dependencies = [
-  "torch==2.9.1",
+  "torch>=2.9.1",
   # FlashDrive is all-sdpa; drop the alpamayo-declared flash-attn (unused,
   # and a slow/RAM-heavy source build). Never-true marker excludes it.
   "flash-attn; platform_system == 'FlashDriveNever'",
