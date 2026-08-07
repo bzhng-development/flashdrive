@@ -76,6 +76,10 @@ class Fp4Linear(nn.Module):
         else:
             x_gs, alpha = self.input_global_scale, self.alpha
         x_fp4, x_sf = fp4_quantize(x_2d, x_gs)
+        # Swept at our shapes on B300: cute-dsl 61.1us vs cutlass 82.8 per
+        # layer-set at M=1; at M=1460 cutlass+autotune wins (360 vs 370).
+        # Same weight prep for both, so switch per call on M.
+        backend = "cute-dsl" if x_2d.shape[0] <= 64 else "cutlass"
         out = mm_fp4(
             x_fp4,
             self.weight_fp4_t,
@@ -83,7 +87,7 @@ class Fp4Linear(nn.Module):
             self.weight_sf_t,
             alpha,
             torch.bfloat16,
-            backend="cutlass",
+            backend=backend,
         )
         out = out.reshape(*x.shape[:-1], self.out_features)
         if self.output_sizes is not None:
