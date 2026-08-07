@@ -115,6 +115,50 @@ class ARDecodeMixin:
                     layer.mlp.fuse_act = True
         logger.info("sgl-kernel norm/act fusions enabled.")
 
+    def setup_norm_quant(self) -> None:
+        """Arm static-scale calibration for the fused add+norm+quant MLP path.
+
+        Hooks record the post-attention-norm output amax per VLM layer during
+        the first (eager) full prefill; ``_finalize_norm_quant`` then freezes
+        ``scale = amax * 1.05 / 448`` and enables the fused path (flashinfer
+        ``fused_add_rmsnorm_quant`` + prequantized gate_up).
+        """
+        from flashdrive.fp8_linear import Fp8RowLinear
+
+        self._norm_quant_amax: dict[int, float] = {}
+        self._norm_quant_hooks = []
+        for idx, layer in enumerate(self.vlm.model.language_model.layers):
+            if not isinstance(layer.mlp.gate_up_proj, Fp8RowLinear):
+                continue
+
+            def hook(module, args, output, idx=idx):
+                amax = output.detach().abs().amax().item()
+                self._norm_quant_amax[idx] = max(self._norm_quant_amax.get(idx, 0.0), amax)
+
+            self._norm_quant_hooks.append(
+                layer.post_attention_layernorm.register_forward_hook(hook)
+            )
+        logger.info("norm+quant calibration armed on %d layers.", len(self._norm_quant_hooks))
+
+    def _finalize_norm_quant(self) -> None:
+        if not getattr(self, "_norm_quant_hooks", None):
+            return
+        for hook in self._norm_quant_hooks:
+            hook.remove()
+        self._norm_quant_hooks = []
+        device = next(self.parameters()).device
+        max_seq = self.prefill_seq_length
+        for idx, layer in enumerate(self.vlm.model.language_model.layers):
+            amax = self._norm_quant_amax.get(idx)
+            if amax is None:
+                continue
+            scale = max(amax, 1e-6) * 1.05 / 448.0
+            layer.norm_quant_scale = torch.tensor([scale], dtype=torch.float32, device=device)
+            layer.norm_quant_scale_vec = torch.full(
+                (max_seq,), scale, dtype=torch.float32, device=device
+            )
+        logger.info("norm+quant static scales frozen (%d layers).", len(self._norm_quant_amax))
+
     def setup_flashinfer_decode(self) -> None:
         """Wire the flashinfer decode fast path (sglang-style paged GQA decode).
 
@@ -468,6 +512,7 @@ class A2SuperMixin:
             if getattr(self, "_fi", None) is not None:
                 self._fi.setup_stream(self.max_cache_len)
             self._first_prefill(input_ids, attention_mask, pixel_values, image_grid_thw)
+            self._finalize_norm_quant()
             self._shift_streaming_kv_cache()
             return (None, None, None) if return_extra else (None, None)
 

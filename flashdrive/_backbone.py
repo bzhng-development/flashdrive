@@ -372,12 +372,57 @@ class Qwen3VLTextDecoderLayer(qwen3vl.Qwen3VLTextDecoderLayer):
     """
 
     fuse_norms = False
+    # Static-scale add+norm+quant fusion for the post-attention norm feeding a
+    # prequantized gate_up. Set by setup_norm_quant after calibration:
+    # norm_quant_scale (1,) fp32 and norm_quant_scale_vec (max_seq,) fp32.
+    norm_quant_scale = None
+    norm_quant_scale_vec = None
+
+    @torch.compiler.disable
+    def _fused_add_norm_quant_mlp(
+        self, attn_out: torch.Tensor, residual: torch.Tensor
+    ) -> torch.Tensor:
+        """attn residual-add + post-norm + fp8 quant in one kernel, then the
+        MLP on the prequantized input. Returns mlp_out; ``residual`` is
+        mutated in place to (attn_out + residual)."""
+        from flashinfer.norm import fused_add_rmsnorm_quant
+
+        seq = attn_out.shape[0]
+        x_fp8 = torch.empty(seq, attn_out.shape[1], dtype=torch.float8_e4m3fn, device=attn_out.device)
+        fused_add_rmsnorm_quant(
+            x_fp8,
+            attn_out,
+            residual,
+            self.post_attention_layernorm.weight,
+            self.norm_quant_scale,
+            eps=self.post_attention_layernorm.variance_epsilon,
+            enable_pdl=True,
+        )
+        mlp = self.mlp
+        gate_up = mlp.gate_up_proj.forward_prequant(x_fp8, self.norm_quant_scale_vec[:seq])
+        if isinstance(gate_up, tuple):
+            gate, up = gate_up
+            fused = mlp.act_fn(gate) * up
+        else:
+            import sgl_kernel
+
+            fused = sgl_kernel.silu_and_mul(gate_up)
+        return mlp.down_proj(fused)
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         **kwargs: Any,
     ) -> torch.Tensor:
+        if self.norm_quant_scale is not None:
+            shape = hidden_states.shape
+            flat = hidden_states.reshape(-1, shape[-1])
+            normed = self.input_layernorm(hidden_states)
+            attn_out, _ = self.self_attn(hidden_states=normed, **kwargs)
+            attn_flat = attn_out.reshape(-1, shape[-1]).contiguous()
+            residual = flat.contiguous().clone() if not flat.is_contiguous() else flat.clone()
+            mlp_out = self._fused_add_norm_quant_mlp(attn_flat, residual)
+            return (residual + mlp_out.reshape(-1, shape[-1])).reshape(shape)
         if not self.fuse_norms:
             return super().forward(hidden_states, **kwargs)
 

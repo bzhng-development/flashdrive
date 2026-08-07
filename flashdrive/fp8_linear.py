@@ -95,6 +95,18 @@ class Fp8RowLinear(nn.Module):
         finally:
             self.output_sizes = sizes
 
+    def forward_prequant(self, x_fp8: torch.Tensor, x_scale: torch.Tensor):
+        """GEMM on caller-quantized input (e.g. a fused norm+quant producer).
+
+        ``x_fp8`` is (M, K) float8_e4m3fn, ``x_scale`` (M,) float32.
+        """
+        from sgl_kernel import fp8_scaled_mm
+
+        out = fp8_scaled_mm(x_fp8, self.weight_fp8.t(), x_scale, self.weight_scale, torch.bfloat16)
+        if self.output_sizes is not None:
+            return torch.split(out, self.output_sizes, dim=-1)
+        return out
+
 
 def quantize_vlm_fp8(model: nn.Module) -> int:
     """Swap every decoder-layer linear of the VLM language model to Fp8RowLinear.

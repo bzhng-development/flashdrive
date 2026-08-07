@@ -266,6 +266,10 @@ def main() -> None:
 
         swapped = quantize_vlm_fp8(model)
         logger.info("VLM decoder layers quantized to per-row FP8 (sgl-kernel, %d).", swapped)
+        import os as _os2
+
+        if _os2.environ.get("FLASHDRIVE_NORM_QUANT", "0") == "1":
+            model.setup_norm_quant()
     elif args.fp8_vlm:
         # Per-tensor scaling: the rowwise-scaled _scaled_mm in torch cu128 hits a
         # CUTLASS sm90-only TMA kernel on sm103; per-tensor routes through cuBLASLt.
