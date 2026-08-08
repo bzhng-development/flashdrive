@@ -378,6 +378,37 @@ class Qwen3VLTextDecoderLayer(qwen3vl.Qwen3VLTextDecoderLayer):
     norm_quant_scale = None
     norm_quant_scale_vec = None
 
+    # add+norm+fp4-quant fusion for Fp4Linear MLPs (cute-dsl kernel); enabled
+    # per layer by setup_fp4_norm_quant after window-0 calibration freezes the
+    # input scale (the fused path bypasses the calibration pre-hook).
+    fp4_norm_quant = False
+
+    @torch.compiler.disable
+    def _fused_add_norm_fp4quant_mlp(
+        self, attn_out: torch.Tensor, residual: torch.Tensor
+    ) -> torch.Tensor:
+        """attn residual-add + post-norm + fp4 quant in one cute-dsl kernel,
+        then the MLP on the prequantized input. Returns mlp_out; ``residual``
+        is mutated in place to (attn_out + residual)."""
+        from flashinfer.norm import add_rmsnorm_fp4quant
+
+        mlp = self.mlp
+        gate_up = mlp.gate_up_proj
+        y_fp4, sf = add_rmsnorm_fp4quant(
+            attn_out,
+            residual,
+            self.post_attention_layernorm.weight,
+            # cute-dsl global_scale convention is amax/(448*6) — the inverse
+            # of fp4_quantize's; the stored block scales come out identical,
+            # so the GEMM alpha is unchanged.
+            global_scale=gate_up.input_global_scale_inv,
+            eps=self.post_attention_layernorm.variance_epsilon,
+            is_sf_swizzled_layout=True,
+            enable_pdl=True,
+        )
+        gate, up = gate_up.forward_prequant(y_fp4, sf)
+        return mlp.down_proj(mlp.act_fn(gate) * up)
+
     @torch.compiler.disable
     def _fused_add_norm_quant_mlp(
         self, attn_out: torch.Tensor, residual: torch.Tensor
@@ -414,6 +445,15 @@ class Qwen3VLTextDecoderLayer(qwen3vl.Qwen3VLTextDecoderLayer):
         hidden_states: torch.Tensor,
         **kwargs: Any,
     ) -> torch.Tensor:
+        if self.fp4_norm_quant:
+            shape = hidden_states.shape
+            flat = hidden_states.reshape(-1, shape[-1])
+            normed = self.input_layernorm(hidden_states)
+            attn_out, _ = self.self_attn(hidden_states=normed, **kwargs)
+            attn_flat = attn_out.reshape(-1, shape[-1]).contiguous()
+            residual = flat.contiguous().clone() if not flat.is_contiguous() else flat.clone()
+            mlp_out = self._fused_add_norm_fp4quant_mlp(attn_flat, residual)
+            return (residual + mlp_out.reshape(-1, shape[-1])).reshape(shape)
         if self.norm_quant_scale is not None:
             shape = hidden_states.shape
             flat = hidden_states.reshape(-1, shape[-1])

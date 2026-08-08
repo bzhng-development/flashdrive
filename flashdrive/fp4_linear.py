@@ -54,6 +54,10 @@ class Fp4Linear(nn.Module):
             self.register_buffer("weight_global_scale", w_gs)
             # Placeholder until calibration freezes the real input amax.
             self.register_buffer("input_global_scale", torch.ones(1, device=weight.device))
+            # Reciprocal for the cute-dsl norm+quant producer, whose
+            # global_scale convention is amax/(448*6) — the inverse of
+            # fp4_quantize's (448*6)/amax (fp4_common.py: sf = amax/(6*gs)).
+            self.register_buffer("input_global_scale_inv", torch.ones(1, device=weight.device))
             self.register_buffer("alpha", (1.0 / w_gs).view(1))
         self.out_features = linear.weight.shape[0]
         self.in_features = linear.weight.shape[1]
@@ -62,6 +66,7 @@ class Fp4Linear(nn.Module):
     def freeze_input_scale(self) -> None:
         amax = max(self.calibrated_amax, 1e-6) * 1.05
         self.input_global_scale.fill_(_FP4_GLOBAL / amax)
+        self.input_global_scale_inv.fill_(amax / _FP4_GLOBAL)
         self.alpha.copy_((1.0 / (self.weight_global_scale * self.input_global_scale)).view(1))
 
     # Dynamo cannot trace mm_fp4 (flashinfer's autotuner uses PEP-585
@@ -103,6 +108,27 @@ class Fp4Linear(nn.Module):
             return self.forward(x)
         finally:
             self.output_sizes = sizes
+
+    @torch.compiler.disable
+    def forward_prequant(self, x_fp4: torch.Tensor, x_sf: torch.Tensor):
+        """GEMM on caller-quantized fp4 input (e.g. the fused add+norm+quant
+        producer). ``x_fp4`` (M, K/2) e2m1-packed, ``x_sf`` swizzled e4m3
+        block scales quantized against ``input_global_scale``."""
+        from flashinfer.gemm import mm_fp4
+
+        backend = "cute-dsl" if _CUTEDSL_SMALL_M and x_fp4.shape[0] <= 64 else "cutlass"
+        out = mm_fp4(
+            x_fp4,
+            self.weight_fp4_t,
+            x_sf,
+            self.weight_sf_t,
+            self.alpha,
+            torch.bfloat16,
+            backend=backend,
+        )
+        if self.output_sizes is not None:
+            return torch.split(out, self.output_sizes, dim=-1)
+        return out
 
 
 def _geomean(scales: list[torch.Tensor]) -> torch.Tensor:
@@ -230,3 +256,10 @@ def finalize_fp4_calibration(model: nn.Module) -> None:
             module.freeze_input_scale()
             count += 1
     logger.info("FP4 input scales frozen (%d linears).", count)
+    if os.environ.get("FLASHDRIVE_FP4_NORM_QUANT", "0") == "1":
+        enabled = 0
+        for layer in model.vlm.model.language_model.layers:
+            if isinstance(layer.mlp.gate_up_proj, Fp4Linear):
+                layer.fp4_norm_quant = True
+                enabled += 1
+        logger.info("add+norm+fp4quant fusion enabled on %d layers.", enabled)
