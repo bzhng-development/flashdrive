@@ -398,10 +398,11 @@ class Qwen3VLTextDecoderLayer(qwen3vl.Qwen3VLTextDecoderLayer):
             attn_out,
             residual,
             self.post_attention_layernorm.weight,
-            # cute-dsl global_scale convention is amax/(448*6) — the inverse
-            # of fp4_quantize's; the stored block scales come out identical,
-            # so the GEMM alpha is unchanged.
-            global_scale=gate_up.input_global_scale_inv,
+            # Same (448*6)/amax convention as fp4_quantize — verified by byte
+            # diff (99.2% fp4 / 92.4% sf match incl. padding rows); the
+            # "inverse" reading of the raw cute-dsl internals was wrong for
+            # this wrapper.
+            global_scale=gate_up.input_global_scale,
             eps=self.post_attention_layernorm.variance_epsilon,
             is_sf_swizzled_layout=True,
             enable_pdl=True,

@@ -84,8 +84,7 @@ class Fp4Linear(nn.Module):
             if weight_block_amax is not None:
                 from flashinfer.fp4_quantization import nvfp4_block_scale_interleave
 
-                packed, sf_rowmajor = _pack_e2m1_with_scales(weight, weight_block_amax, w_gs)
-                w_fp4 = packed.view(torch.float4_e2m1fn_x2)
+                w_fp4, sf_rowmajor = _pack_e2m1_with_scales(weight, weight_block_amax, w_gs)
                 w_sf = nvfp4_block_scale_interleave(sf_rowmajor.view(torch.uint8).contiguous())
             else:
                 w_fp4, w_sf = fp4_quantize(weight, w_gs)
@@ -156,10 +155,13 @@ class Fp4Linear(nn.Module):
         block scales quantized against ``input_global_scale``."""
         from flashinfer.gemm import mm_fp4
 
-        # The sm103 cutlass GEMM type-checks for float4_e2m1fn_x2; some
-        # producers (add_rmsnorm_fp4quant) hand back uint8 storage.
-        if x_fp4.dtype == torch.uint8:
-            x_fp4 = x_fp4.view(torch.float4_e2m1fn_x2)
+        # mm_fp4's conversion path keys off fp4_quantize's uint8 convention;
+        # an e2m1x2-typed activation (add_rmsnorm_fp4quant) skips it and the
+        # WEIGHT reaches the kernel unconverted. Normalize to uint8.
+        if x_fp4.dtype != torch.uint8:
+            x_fp4 = x_fp4.view(torch.uint8)
+        if x_sf.dtype != torch.uint8:
+            x_sf = x_sf.view(torch.uint8)
         backend = "cute-dsl" if _CUTEDSL_SMALL_M and x_fp4.shape[0] <= 64 else "cutlass"
         out = mm_fp4(
             x_fp4,
