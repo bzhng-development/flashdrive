@@ -29,15 +29,48 @@ _DYNAMIC_ACT_SCALE = os.environ.get("FLASHDRIVE_FP4_DYNAMIC", "0") == "1"
 _CUTEDSL_SMALL_M = os.environ.get("FLASHDRIVE_FP4_CUTEDSL", "1") == "1"
 
 
+_E2M1_BOUNDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+
+
+def _pack_e2m1_with_scales(
+    weight: torch.Tensor, block_amax: torch.Tensor, w_gs: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack (N, K) weights to e2m1 nibble pairs against calibrated block
+    scales (e.g. modelopt's MSE-swept amaxes), plus the e4m3 scale factors in
+    the row-major layout ``nvfp4_block_scale_interleave`` consumes.
+
+    Dequant contract matches fp4_quantize: W_hat = e2m1 * sf_e4m3 / w_gs.
+    A reconstruction check guards the nibble order / scale conventions.
+    """
+    w = weight.detach().float()
+    sf_e4m3 = (block_amax.to(w.device).float() / 6.0 * w_gs).to(torch.float8_e4m3fn)
+    sf_dec = (sf_e4m3.float() / w_gs).repeat_interleave(16, dim=1).clamp(min=1e-30)
+    scaled = (w / sf_dec).clamp(-6.0, 6.0)
+    bounds = torch.tensor(_E2M1_BOUNDS, device=w.device)
+    code = torch.bucketize(scaled.abs(), bounds).to(torch.uint8) | (
+        (scaled < 0).to(torch.uint8) << 3
+    )
+    packed = code[:, 0::2] | (code[:, 1::2] << 4)
+
+    mags = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=w.device)
+    dec = mags[code & 0x7] * torch.where(code & 0x8 != 0, -1.0, 1.0)
+    rel = ((dec * sf_dec - w).abs().mean() / w.abs().mean().clamp(min=1e-12)).item()
+    if rel > 0.5:
+        raise ValueError(f"e2m1 packing reconstruction off (rel={rel:.3f}) — convention bug")
+    return packed, sf_e4m3
+
+
 class Fp4Linear(nn.Module):
     """W4A4 NVFP4 linear (flashinfer cutlass ``mm_fp4``).
 
     Built from the ``nn.Linear`` / ``FusedLinear`` it replaces; the fused
     split is preserved. ``input_global_scale`` starts as a placeholder and is
-    frozen by ``finalize_fp4_calibration``.
+    frozen by ``finalize_fp4_calibration``. ``weight_block_amax`` (N, K/16)
+    overrides the data-free block scales with calibrated ones (modelopt MSE
+    sweep) — the weight is then packed here instead of by fp4_quantize.
     """
 
-    def __init__(self, linear: nn.Module) -> None:
+    def __init__(self, linear: nn.Module, weight_block_amax: torch.Tensor | None = None) -> None:
         super().__init__()
         if getattr(linear, "bias", None) is not None:
             raise ValueError("Fp4Linear supports bias-free projections only.")
@@ -48,7 +81,14 @@ class Fp4Linear(nn.Module):
             weight = linear.weight.detach().to(torch.bfloat16)
             w_amax = weight.abs().amax().float().clamp(min=1e-12)
             w_gs = (_FP4_GLOBAL / w_amax).view(1)
-            w_fp4, w_sf = fp4_quantize(weight, w_gs)
+            if weight_block_amax is not None:
+                from flashinfer.fp4_quantization import nvfp4_block_scale_interleave
+
+                packed, sf_rowmajor = _pack_e2m1_with_scales(weight, weight_block_amax, w_gs)
+                w_fp4 = packed.view(torch.float4_e2m1fn_x2)
+                w_sf = nvfp4_block_scale_interleave(sf_rowmajor.view(torch.uint8).contiguous())
+            else:
+                w_fp4, w_sf = fp4_quantize(weight, w_gs)
             self.register_buffer("weight_fp4_t", w_fp4.t())
             self.register_buffer("weight_sf_t", w_sf.t())
             self.register_buffer("weight_global_scale", w_gs)
@@ -116,6 +156,10 @@ class Fp4Linear(nn.Module):
         block scales quantized against ``input_global_scale``."""
         from flashinfer.gemm import mm_fp4
 
+        # The sm103 cutlass GEMM type-checks for float4_e2m1fn_x2; some
+        # producers (add_rmsnorm_fp4quant) hand back uint8 storage.
+        if x_fp4.dtype == torch.uint8:
+            x_fp4 = x_fp4.view(torch.float4_e2m1fn_x2)
         backend = "cute-dsl" if _CUTEDSL_SMALL_M and x_fp4.shape[0] <= 64 else "cutlass"
         out = mm_fp4(
             x_fp4,
@@ -129,6 +173,18 @@ class Fp4Linear(nn.Module):
         if self.output_sizes is not None:
             return torch.split(out, self.output_sizes, dim=-1)
         return out
+
+
+def _probe_imported_weights(fp4: "Fp4Linear", original: nn.Module) -> None:
+    """One-time GEMM sanity check for imported block scales: a wrong swizzle
+    or nibble order reads as garbage here, not as a subtle minADE drop."""
+    x = torch.randn(8, fp4.in_features, dtype=torch.bfloat16, device=fp4.weight_fp4_t.device)
+    ref = torch.nn.functional.linear(x, original.weight.to(torch.bfloat16))
+    out = fp4.forward_concat(x)
+    rel = ((out.float() - ref.float()).abs().mean() / ref.float().abs().mean()).item()
+    logger.info("imported-weight GEMM probe rel_err=%.4f (fp4-typical ~0.1)", rel)
+    if rel > 0.5:
+        raise ValueError(f"imported weight scales produce garbage GEMM (rel={rel:.3f})")
 
 
 def _geomean(scales: list[torch.Tensor]) -> torch.Tensor:
@@ -190,13 +246,17 @@ def quantize_vlm_fp4(model: nn.Module, prescales_path: str | None = None) -> int
     """
     from flashdrive.fp8_linear import Fp8RowLinear
 
-    prescales = None
+    prescales = weight_scales = None
     if prescales_path is not None:
         payload = torch.load(prescales_path, map_location="cpu", weights_only=True)
-        if payload["convention"] != "input_multiplier":
-            raise ValueError(f"unknown prescale convention {payload['convention']!r}")
-        prescales = payload["prescales"]
-        logger.info("AWQ pre-scales loaded for %d layers.", len(prescales))
+        if payload["convention"] == "input_multiplier":
+            prescales = payload["prescales"]
+            logger.info("AWQ pre-scales loaded for %d layers.", len(prescales))
+        elif payload["convention"] == "block_amax_div6":
+            weight_scales = payload["weight_scales"]
+            logger.info("MSE weight block scales loaded for %d layers.", len(weight_scales))
+        else:
+            raise ValueError(f"unknown calibration convention {payload['convention']!r}")
 
     text_config = model.vlm.config.get_text_config(decoder=True)
     num_q_heads = text_config.num_attention_heads
@@ -224,10 +284,23 @@ def quantize_vlm_fp4(model: nn.Module, prescales_path: str | None = None) -> int
                 num_kv_heads=num_kv_heads,
                 head_dim=head_dim,
             )
+        layer_wamax: dict[str, torch.Tensor] = {}
+        if weight_scales is not None:
+            ws = weight_scales[idx]
+            layer_wamax = {
+                "qkv_proj": torch.cat([ws["q_proj"], ws["k_proj"], ws["v_proj"]]),
+                "o_proj": ws["o_proj"],
+                "gate_up_proj": torch.cat([ws["gate_proj"], ws["up_proj"]]),
+                "down_proj": ws["down_proj"],
+            }
         for parent in layer.modules():
             for name, child in list(parent.named_children()):
                 if isinstance(child, (nn.Linear, FusedLinear)):
-                    fp4 = Fp4Linear(child).to(child.weight.device)
+                    fp4 = Fp4Linear(child, weight_block_amax=layer_wamax.get(name)).to(
+                        child.weight.device
+                    )
+                    if layer_wamax and swapped == 0:
+                        _probe_imported_weights(fp4, child)
                     setattr(parent, name, fp4)
                     swapped += 1
 
