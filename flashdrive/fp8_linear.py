@@ -122,3 +122,21 @@ def quantize_vlm_fp8(model: nn.Module) -> int:
                     setattr(parent, name, Fp8RowLinear(child).to(child.weight.device))
                     swapped += 1
     return swapped
+
+
+def quantize_expert_fp8(model: nn.Module) -> int:
+    """Swap the action expert's decoder-layer linears to Fp8RowLinear.
+
+    Run after expert fusion. The action in/out projections and norms stay as
+    they are — only the expert LM's q/k/v/o and MLP projections quantize.
+    Fp8RowLinear casts its input to bf16 internally, which also covers the
+    expert's fp32-under-autocast entry points. Returns the number of swaps.
+    """
+    swapped = 0
+    for layer in model.expert_lm.layers:
+        for parent in layer.modules():
+            for name, child in list(parent.named_children()):
+                if isinstance(child, (nn.Linear, FusedLinear)):
+                    setattr(parent, name, Fp8RowLinear(child).to(child.weight.device))
+                    swapped += 1
+    return swapped

@@ -105,16 +105,77 @@ class Fp4Linear(nn.Module):
             self.output_sizes = sizes
 
 
-def quantize_vlm_fp4(model: nn.Module) -> int:
+def _geomean(scales: list[torch.Tensor]) -> torch.Tensor:
+    return torch.exp(torch.stack([s.log() for s in scales]).mean(0))
+
+
+def _fold_layer_prescales(
+    layer: nn.Module,
+    scales: dict[str, torch.Tensor],
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+) -> None:
+    """Fold AWQ input pre-scales into the producers so runtime stays scale-free.
+
+    modelopt convention: effective input is ``x * s``; compensating weight fold
+    is columns ``/= s``. Producers: norm gammas for qkv / gate_up, v rows for o
+    (s group-reduced over the q-heads sharing each kv head — v only has Hkv
+    channels), up rows for down. Linears sharing an input merge by geomean.
+    """
+    device = layer.input_layernorm.weight.device
+    s_qkv = _geomean([scales["q_proj"], scales["k_proj"], scales["v_proj"]]).to(device)
+    s_gu = _geomean([scales["gate_proj"], scales["up_proj"]]).to(device)
+    s_down = scales["down_proj"].to(device)
+    group = num_q_heads // num_kv_heads
+    s_o_kv = torch.exp(
+        scales["o_proj"].to(device).log().view(num_kv_heads, group, head_dim).mean(1)
+    )  # (Hkv, D); q-heads are kv-major (transformers repeat_kv layout)
+    s_o_eff = s_o_kv.repeat_interleave(group, dim=0).flatten()
+
+    def scale_(param: torch.Tensor, factor: torch.Tensor, dim: int) -> None:
+        shaped = factor if dim == -1 else factor.unsqueeze(1)
+        param.copy_((param.float() * shaped.float()).to(param.dtype))
+
+    with torch.no_grad():
+        attn, mlp = layer.self_attn, layer.mlp
+        scale_(layer.input_layernorm.weight, s_qkv, dim=-1)
+        scale_(layer.post_attention_layernorm.weight, s_gu, dim=-1)
+        scale_(attn.qkv_proj.weight, 1.0 / s_qkv, dim=-1)
+        v_start = attn.qkv_proj.output_sizes[0] + attn.qkv_proj.output_sizes[1]
+        scale_(attn.qkv_proj.weight[v_start:], s_o_kv.flatten(), dim=0)
+        scale_(attn.o_proj.weight, 1.0 / s_o_eff, dim=-1)
+        scale_(mlp.gate_up_proj.weight, 1.0 / s_gu, dim=-1)
+        scale_(mlp.gate_up_proj.weight[mlp.gate_up_proj.output_sizes[0] :], s_down, dim=0)
+        scale_(mlp.down_proj.weight, 1.0 / s_down, dim=-1)
+
+
+def quantize_vlm_fp4(model: nn.Module, prescales_path: str | None = None) -> int:
     """Swap every decoder-layer linear of the VLM language model to Fp4Linear
     and arm input-amax calibration hooks (freeze via finalize_fp4_calibration).
     Run before the first window; lm_head / embeddings / expert stay bf16.
 
     FLASHDRIVE_FP4_FP8_LAYERS (e.g. "0,1,62,63") keeps those decoder layers on
     Fp8RowLinear — the quantization-sensitive ends of the stack at ~0.25ms.
+
+    ``prescales_path`` (from scripts/calibrate_fp4_ptq.py) folds modelopt
+    AWQ-lite activation pre-scales into producers/weights before quantizing
+    (FP8 layers skip the fold — they keep the unfolded weights).
     """
     from flashdrive.fp8_linear import Fp8RowLinear
 
+    prescales = None
+    if prescales_path is not None:
+        payload = torch.load(prescales_path, map_location="cpu", weights_only=True)
+        if payload["convention"] != "input_multiplier":
+            raise ValueError(f"unknown prescale convention {payload['convention']!r}")
+        prescales = payload["prescales"]
+        logger.info("AWQ pre-scales loaded for %d layers.", len(prescales))
+
+    text_config = model.vlm.config.get_text_config(decoder=True)
+    num_q_heads = text_config.num_attention_heads
+    num_kv_heads = text_config.num_key_value_heads
+    head_dim = text_config.head_dim
     fp8_layers = {
         int(i)
         for i in os.environ.get("FLASHDRIVE_FP4_FP8_LAYERS", "").split(",")
@@ -129,6 +190,14 @@ def quantize_vlm_fp4(model: nn.Module) -> int:
                     if isinstance(child, (nn.Linear, FusedLinear)):
                         setattr(parent, name, Fp8RowLinear(child).to(child.weight.device))
             continue
+        if prescales is not None:
+            _fold_layer_prescales(
+                layer,
+                scales=prescales[idx],
+                num_q_heads=num_q_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+            )
         for parent in layer.modules():
             for name, child in list(parent.named_children()):
                 if isinstance(child, (nn.Linear, FusedLinear)):

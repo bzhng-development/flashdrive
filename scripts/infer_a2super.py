@@ -257,6 +257,18 @@ def main() -> None:
         help="NVFP4 W4A4 VLM decoder linears (flashinfer cutlass mm_fp4); "
         "input scales calibrate on the window-0 prefill. Overrides --fp8-vlm.",
     )
+    parser.add_argument(
+        "--fp4-prescales",
+        default=None,
+        help="modelopt AWQ-lite pre-scale export (scripts/calibrate_fp4_ptq.py) "
+        "to fold into the FP4 layers before quantizing.",
+    )
+    parser.add_argument(
+        "--fp8-expert",
+        action="store_true",
+        help="Quantize the action expert's decoder linears to per-row FP8 "
+        "(sgl-kernel), same scheme as the VLM sglk path.",
+    )
     args = parser.parse_args()
 
     torch_compile = None if args.torch_compile.lower() == "none" else args.torch_compile
@@ -267,10 +279,14 @@ def main() -> None:
     if cache_steps and not args.optimized:
         parser.error("--cache-steps requires --optimized (euler_with_cache lives in FlashDrive).")
 
+    if args.fp8_expert:
+        from flashdrive.fp8_linear import quantize_expert_fp8
+
+        logger.info("Expert layers quantized to per-row FP8 (%d).", quantize_expert_fp8(model))
     if args.fp4_vlm:
         from flashdrive.fp4_linear import quantize_vlm_fp4
 
-        swapped = quantize_vlm_fp4(model)
+        swapped = quantize_vlm_fp4(model, prescales_path=args.fp4_prescales)
         logger.info("VLM decoder layers quantized to NVFP4 W4A4 (%d).", swapped)
     elif args.fp8_vlm and args.fp8_backend == "sglk":
         from flashdrive.fp8_linear import quantize_vlm_fp8
