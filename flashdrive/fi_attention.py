@@ -322,9 +322,12 @@ class FlashInferDecode:
         # 1.0 — post-norm K sits at O(1) and V well inside e4m3's ±448 finite
         # range, so scale calibration buys nothing. Every hot-scratch writer
         # (refresh, fused store, legacy attend) dual-writes; the bf16 copies
-        # stay exact for the fa2 prefill/expert consumers.
+        # stay exact for the fa2 prefill/expert consumers. Measured NEGATIVE
+        # at our shape (B300, 1×64q/8kv/128, kv~1.7k): trtllm-gen decode is
+        # overhead-bound, not bandwidth-bound (whole KV read ~0.9us of DRAM
+        # time), and the fp8 path runs 7.2 vs 5.9us/layer bf16 — default off.
         self.kv_fp8 = (
-            backend == "trtllm-gen" and os.environ.get("FLASHDRIVE_FP8_KV", "1") == "1"
+            backend == "trtllm-gen" and os.environ.get("FLASHDRIVE_FP8_KV", "0") == "1"
         )
         if self.kv_fp8:
             self.k_scratch_fp8 = torch.zeros(
