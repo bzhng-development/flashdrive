@@ -96,9 +96,19 @@ class _LayerContext:
         # (1, H, q_len, D) -> (q_len, 1, H, D) so dim 0 indexes pages.
         k_scratch.index_copy_(0, cache_position, k_roped_cur.permute(2, 0, 1, 3).to(dtype))
         v_scratch.index_copy_(0, cache_position, v_cur.permute(2, 0, 1, 3).to(dtype))
+        if shared.kv_fp8 and self.q_len == 1:
+            fp8 = torch.float8_e4m3fn
+            shared.k_scratch_fp8[self.layer_idx].index_copy_(
+                0, cache_position, k_roped_cur.permute(2, 0, 1, 3).clamp(-448.0, 448.0).to(fp8)
+            )
+            shared.v_scratch_fp8[self.layer_idx].index_copy_(
+                0, cache_position, v_cur.permute(2, 0, 1, 3).clamp(-448.0, 448.0).to(fp8)
+            )
         seq_len = q_roped.shape[2]
         paged = (shared.paged_k[self.layer_idx], shared.paged_v[self.layer_idx])
         if seq_len == 1:
+            if shared.kv_fp8:
+                paged = (shared.paged_k_fp8[self.layer_idx], shared.paged_v_fp8[self.layer_idx])
             out = shared.wrapper.run(q_roped[:, :, 0].to(dtype), paged, **shared.run_kwargs)
         elif seq_len == shared.window_q_len and self.q_len == 1:
             out = shared.prefill_wrapper.run(
@@ -146,23 +156,46 @@ class _LayerContext:
 
         num_q_heads = (qkv.shape[1] - 2 * num_kv * head_dim) // head_dim
         q_out = qkv.new_empty(seq_len, num_q_heads * head_dim)
-        shared.fused_store(
-            qkv,
-            q_out,
-            k_cache,
-            k_hot,
-            v_cache,
-            v_hot,
-            q_norm_weight,
-            k_norm_weight,
-            cos_sin,
-            cache_position,
-            eps,
-        )
+        # VLM contexts (q_len flavor 1 — decode AND streaming prefill calls)
+        # must dual-write the fp8 mirror: decode attends it. Expert contexts
+        # write slots only their own fa2 bf16 attention reads.
+        use_fp8 = shared.kv_fp8 and self.q_len == 1
+        if use_fp8:
+            shared.fused_store_fp8kv(
+                qkv,
+                q_out,
+                k_cache,
+                k_hot,
+                v_cache,
+                v_hot,
+                shared.k_scratch_fp8[self.layer_idx].view(num_slots, num_kv, head_dim),
+                shared.v_scratch_fp8[self.layer_idx].view(num_slots, num_kv, head_dim),
+                q_norm_weight,
+                k_norm_weight,
+                cos_sin,
+                cache_position,
+                eps,
+            )
+        else:
+            shared.fused_store(
+                qkv,
+                q_out,
+                k_cache,
+                k_hot,
+                v_cache,
+                v_hot,
+                q_norm_weight,
+                k_norm_weight,
+                cos_sin,
+                cache_position,
+                eps,
+            )
 
         q = q_out.view(seq_len, num_q_heads, head_dim)
         paged = (shared.paged_k[self.layer_idx], shared.paged_v[self.layer_idx])
         if seq_len == 1:
+            if use_fp8:
+                paged = (shared.paged_k_fp8[self.layer_idx], shared.paged_v_fp8[self.layer_idx])
             out = shared.wrapper.run(q, paged, **shared.run_kwargs)
         elif seq_len == shared.window_q_len and self.q_len == 1:
             out = shared.prefill_wrapper.run(q, paged, **shared.run_kwargs)
@@ -198,6 +231,7 @@ class FlashInferDecode:
         self.layer_contexts: list[_LayerContext] = []
         self.k_scratch: torch.Tensor | None = None
         self.v_scratch: torch.Tensor | None = None
+        self.kv_fp8 = False
         self.wrapper = None
         self._graph: torch.cuda.CUDAGraph | None = None
         self._rope_cache: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -216,13 +250,16 @@ class FlashInferDecode:
 
         self.fused_store = None
         self.use_fused_qkv = False
+        self.fused_store_fp8kv = None
         if os.environ.get("FLASHDRIVE_FUSED_QKV", "1") != "0":
             try:
                 from sglang.kernels.ops.elementwise.fused_qk_norm_rope_store import (
                     fused_qk_norm_rope_store,
+                    fused_qk_norm_rope_store_fp8kv,
                 )
 
                 self.fused_store = fused_qk_norm_rope_store
+                self.fused_store_fp8kv = fused_qk_norm_rope_store_fp8kv
                 self.use_fused_qkv = True
                 logger.info("fused_qk_norm_rope_store enabled for pre-attention.")
             except ImportError:
@@ -281,6 +318,25 @@ class FlashInferDecode:
         self.paged_k = self.k_scratch.view(paged_shape)
         self.paged_v = self.v_scratch.view(paged_shape)
 
+        # FP8 KV cache (decode only): e4m3 mirrors of the hot scratches, scale
+        # 1.0 — post-norm K sits at O(1) and V well inside e4m3's ±448 finite
+        # range, so scale calibration buys nothing. Every hot-scratch writer
+        # (refresh, fused store, legacy attend) dual-writes; the bf16 copies
+        # stay exact for the fa2 prefill/expert consumers.
+        self.kv_fp8 = (
+            backend == "trtllm-gen" and os.environ.get("FLASHDRIVE_FP8_KV", "1") == "1"
+        )
+        if self.kv_fp8:
+            self.k_scratch_fp8 = torch.zeros(
+                self.num_layers, *shape, dtype=torch.float8_e4m3fn, device=device
+            )
+            self.v_scratch_fp8 = torch.zeros(
+                self.num_layers, *shape, dtype=torch.float8_e4m3fn, device=device
+            )
+            self.paged_k_fp8 = self.k_scratch_fp8.view(paged_shape)
+            self.paged_v_fp8 = self.v_scratch_fp8.view(paged_shape)
+            logger.info("fp8 (e4m3) KV cache enabled for trtllm-gen decode.")
+
         self._workspace = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=device)
         self._indptr_buf = torch.tensor([0, num_pages], dtype=torch.int32, device=device)
         self._indices_buf = torch.arange(num_pages, dtype=torch.int32, device=device)
@@ -314,8 +370,8 @@ class FlashInferDecode:
             self.num_kv_heads,
             self.head_dim,
             ps,
-            data_type=torch.bfloat16,
             q_data_type=torch.bfloat16,
+            kv_data_type=torch.float8_e4m3fn if self.kv_fp8 else torch.bfloat16,
         )
         self._graph = None
 
@@ -376,6 +432,11 @@ class FlashInferDecode:
             roped = apply_rotary_pos_emb_single(keys, cos, sin)
             self.k_scratch[idx][:L].copy_(roped[0].permute(1, 0, 2).unsqueeze(1))
             self.v_scratch[idx][:L].copy_(layer.values[0].permute(1, 0, 2).unsqueeze(1))
+        if self.kv_fp8:
+            # Full-tensor mirrors (2 kernels, not 2/layer); clamp keeps the
+            # cast finite — torch's e4m3 cast overflows to inf, not saturate.
+            self.k_scratch_fp8.copy_(self.k_scratch.clamp(-448.0, 448.0))
+            self.v_scratch_fp8.copy_(self.v_scratch.clamp(-448.0, 448.0))
 
     # ============================ Captured prefill ============================
 
