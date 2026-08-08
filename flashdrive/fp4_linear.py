@@ -53,7 +53,7 @@ def _pack_e2m1_with_scales(
     packed = code[:, 0::2] | (code[:, 1::2] << 4)
 
     mags = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=w.device)
-    dec = mags[code & 0x7] * torch.where(code & 0x8 != 0, -1.0, 1.0)
+    dec = mags[(code & 0x7).long()] * torch.where((code & 0x8) != 0, -1.0, 1.0)
     rel = ((dec * sf_dec - w).abs().mean() / w.abs().mean().clamp(min=1e-12)).item()
     if rel > 0.5:
         raise ValueError(f"e2m1 packing reconstruction off (rel={rel:.3f}) — convention bug")
